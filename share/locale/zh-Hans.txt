@@ -1,0 +1,295 @@
+# ntfsrw — 简体中文
+#
+# The messages of the `ntfsrw` command (they also appear in the app: errors,
+# First Aid findings, the Status tab, notifications). Format: see
+# tools/make-locale.sh. tests/localization.sh checks that none is missing.
+
+# ---- drives, access
+= No NTFS drive called '$1'. Run 'ntfsrw status' to see what is plugged in.
+> 没有名为“$1”的 NTFS 磁盘。运行“ntfsrw status”可查看已连接的磁盘。
+= ntfs-3g is not installed at $1 — run install.sh.
+> $1 处未安装 ntfs-3g，请运行 install.sh。
+= macFUSE is not installed — run: brew install --cask macfuse
+> 未安装 macFUSE，请运行：brew install --cask macfuse
+= Helper missing at $1 — run install.sh.
+> $1 处缺少辅助工具，请运行 install.sh。
+= Administrator password needed to open /dev/$1:
+> 打开 /dev/$1 需要管理员密码：
+= No NTFS drives are plugged in.
+> 未连接 NTFS 磁盘。
+= That drive is not mounted.
+> 该磁盘未装载。
+= $1 is not mounted.
+> “$1”未装载。
+= $1 has disappeared.
+> $1 已消失。
+= Usage: $1
+> 用法：$1
+= Unknown command '$1'.
+> 未知命令“$1”。
+
+# ---- why a drive could not be made writable
+= Windows left this drive hibernated (Fast Startup), so writing to it now could damage it. In Windows, do a full Shut down (hold Shift while clicking Shut down) or run 'shutdown /s /f /t 0', then plug the drive back in. If you do not need what Windows had open, First Aid can discard the hibernated session instead.
+> Windows 让这个磁盘处于休眠状态（快速启动），现在写入可能会损坏它。请在 Windows 中完全关机（按住 Shift 键点按“关机”），或运行“shutdown /s /f /t 0”，然后重新插入磁盘。如果不需要 Windows 中已打开的内容，也可以让“急救”丢弃休眠会话。
+= The file system on this drive is damaged. Run First Aid (ntfsrw repair); if that is not enough, connect the drive to a Windows PC and run 'chkdsk /f' on it.
+> 这个磁盘的文件系统已损坏。请运行“急救”（ntfsrw repair）；如果仍不行，请把磁盘接到 Windows 电脑上运行“chkdsk /f”。
+= The drive mounted, but a test write to it failed, so it was not left looking writable.
+> 磁盘已装载，但写入测试失败，因此没有让它显示为可写入。
+= macOS blocked access to the drive. Check System Settings → General → Login Items & Extensions → File System Extensions and make sure macFUSE is switched on.
+> macOS 阻止了对磁盘的访问。请前往“系统设置”→“通用”→“登录项与扩展”→“文件系统扩展”，确认 macFUSE 已打开。
+= The macFUSE file system extension is not enabled. Turn it on in System Settings → General → Login Items & Extensions → File System Extensions.
+> macFUSE 文件系统扩展尚未启用。请在“系统设置”→“通用”→“登录项与扩展”→“文件系统扩展”中将它打开。
+= The mount did not complete. The usual cause is that macFUSE is not allowed yet: switch it on in System Settings → General → Login Items & Extensions → File System Extensions.
+> 装载未完成。通常是因为 macFUSE 尚未获得允许：请在“系统设置”→“通用”→“登录项与扩展”→“文件系统扩展”中将它打开。
+= ntfs-3g said: $1
+> ntfs-3g 的信息：$1
+
+# ---- make writable, read-only, eject
+= $1 is already writable at $2
+> “$1”已经可以写入，位置：$2
+= $1 is in use by First Aid, Rename or Erase — try again when that has finished.
+> “急救”、“重新命名”或“抹掉”正在使用“$1”，请等它完成后再试。
+= Could not release the drive — a file on it is probably open. Close it and try again.
+> 无法释放磁盘，可能有文件正处于打开状态。请关闭后再试。
+= Could not release the volume — a file on it is probably open. Nothing was erased.
+> 无法释放宗卷，可能有文件正处于打开状态。未抹掉任何内容。
+= Could not release $1 — a file on it is probably open. Close it and try again.
+> 无法释放“$1”，可能有文件正处于打开状态。请关闭后再试。
+= No permission to open /dev/$1. Nothing was erased.
+> 没有权限打开 /dev/$1。未抹掉任何内容。
+= No permission to open /dev/$1.
+> 没有权限打开 /dev/$1。
+= Could not mount $1 read-write.
+> 无法以读写方式装载“$1”。
+= $1 is mounted read-only instead.
+> “$1”已改为以只读方式装载。
+= $1 is writable at $2
+> “$1”现在可以写入，位置：$2
+= Could not unmount $1 — a file on it is probably open.
+> 无法卸载 $1，可能有文件正处于打开状态。
+= ntfs-3g is still writing to $1 — do not unplug yet.
+> ntfs-3g 仍在向 $1 写入，请先不要拔出。
+= $1 is read-only and will stay that way until you run: ntfsrw mount $2
+> “$1”现为只读，并会一直保持，直到你运行：ntfsrw mount $2
+= That drive has no volume ID, so the choice cannot be remembered.
+> 该磁盘没有宗卷 ID，因此无法记住这项选择。
+= $1 ejected — safe to unplug.
+> “$1”已推出，可以安全拔出。
+= Could not eject $1; another volume on that disk may be in use.
+> 无法推出“$1”；该磁盘上的其他宗卷可能正在使用中。
+
+# ---- notifications
+= NTFS drive
+> NTFS 磁盘
+= $1 is read-only: Windows left it hibernated. Open NTFS Drives for what to do.
+> “$1”为只读：Windows 让它处于休眠状态。请打开 NTFS Drives 查看处理方法。
+= $1 is read-only: its file system needs First Aid. Open NTFS Drives.
+> “$1”为只读：它的文件系统需要“急救”。请打开 NTFS Drives。
+= $1 could not be made writable — open NTFS Drives for details.
+> 无法将“$1”设为可写入，请打开 NTFS Drives 查看详细信息。
+= $1 is ready — you can read and write.
+> “$1”已就绪，可以读取和写入。
+
+# ---- automatic mode
+= Automatic mode is on: NTFS drives become writable a few seconds after you plug them in.
+> 自动模式已打开：NTFS 磁盘插入几秒钟后即可写入。
+= Could not start the background agent.
+> 无法启动后台代理。
+= Automatic mode is off. Run 'ntfsrw' after plugging a drive in to make it writable.
+> 自动模式已关闭。插入磁盘后运行“ntfsrw”即可将其设为可写入。
+
+# ---- the Status tab (ntfsrw doctor)
+= Version $1
+> 版本 $1
+= Not installed — drives show the macFUSE icon
+> 未安装，磁盘会显示 macFUSE 图标
+= Not installed
+> 未安装
+= NTFS driver
+> NTFS 驱动程序
+= Missing or cannot start
+> 缺失或无法启动
+= Disk access helper
+> 磁盘访问辅助工具
+= Installed, no password prompts
+> 已安装，无需输入密码
+= Installed, but asks for your password each time
+> 已安装，但每次都会要求输入密码
+= Drive icon
+> 磁盘图标
+= Installed
+> 已安装
+= Automatic mode
+> 自动模式
+= On
+> 开
+= Off
+> 关
+= macFUSE $1 installed
+> 已安装 macFUSE $1
+= macFUSE is not installed (brew install --cask macfuse)
+> 未安装 macFUSE（brew install --cask macfuse）
+= ntfs-3g driver: $1
+> ntfs-3g 驱动程序：$1
+= ntfs-3g is installed but cannot start (is macFUSE installed?)
+> ntfs-3g 已安装但无法启动（是否已安装 macFUSE？）
+= ntfs-3g driver missing at $1
+> $1 处缺少 ntfs-3g 驱动程序
+= Disk-access helper installed (no password prompts)
+> 磁盘访问辅助工具已安装（无需输入密码）
+= Disk-access helper installed, but you will be asked for your password on each mount
+> 磁盘访问辅助工具已安装，但每次装载都会要求输入密码
+= Disk-access helper missing at $1
+> $1 处缺少磁盘访问辅助工具
+
+# ---- self-test
+= mkntfs missing at $1
+> $1 处缺少 mkntfs
+= Creating a 256 MB NTFS test image…
+> 正在创建 256 MB 的 NTFS 测试映像…
+= mkntfs failed
+> mkntfs 运行失败
+= Could not attach the test image
+> 无法连接测试映像
+= Mounting it read-write through ntfs-3g ($1 backend)…
+> 正在通过 ntfs-3g（$1 后端）以读写方式装载…
+= Mount failed.
+> 装载失败。
+= Mounted at $1
+> 已装载到 $1
+= Writing files of several sizes…
+> 正在写入多种大小的文件…
+= Writing failed.
+> 写入失败。
+= Unmounting, remounting, and checking every byte…
+> 正在卸载、重新装载并逐字节核对…
+= Unmount failed.
+> 卸载失败。
+= Remount failed.
+> 重新装载失败。
+= All 7 files read back identical after a remount.
+> 重新装载后，全部 7 个文件读回的内容完全一致。
+= Extended attributes (Finder tags and the like) are kept.
+> 扩展属性（访达标签等）得以保留。
+= Extended attributes were not kept.
+> 扩展属性未能保留。
+= Data read back does NOT match what was written. Do not use this setup on real drives.
+> 读回的数据与写入的内容不一致。请勿在真实磁盘上使用当前这套安装。
+= Self-test passed.
+> 自检通过。
+
+# ---- First Aid
+= Another operation is already running on this drive.
+> 这个磁盘上已有另一项操作正在进行。
+= Windows shut this drive down properly; it is safe to write to.
+> Windows 已正常关闭这个磁盘，可以安全写入。
+= Windows is hibernated on this drive (Fast Startup). Until Windows is shut down fully, it can only be opened read-only.
+> Windows 在这个磁盘上处于休眠状态（快速启动）。在 Windows 完全关机之前，它只能以只读方式打开。
+= Windows did not finish with this drive (it was unplugged without ejecting, or Windows stopped unexpectedly). Making it writable discards the unfinished Windows journal.
+> Windows 没有正常结束对这个磁盘的使用（未推出就被拔出，或 Windows 意外停止）。将它设为可写入会丢弃未完成的 Windows 日志。
+= The file system is damaged.
+> 文件系统已损坏。
+= This is not an NTFS volume.
+> 这不是 NTFS 宗卷。
+= The volume could not be opened (code $1).
+> 无法打开宗卷（代码 $1）。
+= The master file table, its backup copy and the boot sector agree.
+> 主文件表、它的备份副本和引导扇区相互一致。
+= The master file table and its backup copy do not agree ($1).
+> 主文件表与它的备份副本不一致（$1）。
+= The master file table and its backup copy do not agree.
+> 主文件表与它的备份副本不一致。
+= Windows has marked this drive for a disk check (chkdsk) the next time it is connected to a PC.
+> Windows 已把这个磁盘标记为下次接到电脑时进行磁盘检查（chkdsk）。
+= The drive itself reports that it is healthy (S.M.A.R.T.).
+> 磁盘自身报告状况良好（S.M.A.R.T.）。
+= The drive reports that it is FAILING (S.M.A.R.T.). Copy your files off it now.
+> 磁盘报告自身即将发生故障（S.M.A.R.T.）。请立即把文件拷贝出来。
+= First Aid for $1
+> “$1”的急救结果
+= (nothing was changed)
+> （未做任何更改）
+= No problems found.
+> 未发现问题。
+= To fix what can be fixed on a Mac:  ntfsrw repair $1
+> 要修复能在 Mac 上修复的问题，请运行：ntfsrw repair $1
+= Repair tools are missing — run install.sh.
+> 缺少修复工具，请运行 install.sh。
+= $1 holds a hibernated Windows session.
+> “$1”上有一个休眠的 Windows 会话。
+= The safe fix is in Windows: do a full Shut down (hold Shift while clicking Shut down), then reconnect the drive.
+> 稳妥的做法是在 Windows 中完全关机（按住 Shift 键点按“关机”），然后重新连接磁盘。
+= To discard that session instead — anything unsaved in Windows is lost:  ntfsrw repair $1 --discard-hibernation
+> 若要改为丢弃该会话（Windows 中未保存的内容都会丢失），请运行：ntfsrw repair $1 --discard-hibernation
+= The hibernated Windows session was discarded.
+> 已丢弃休眠的 Windows 会话。
+= Nothing was damaged. The Windows journal was reset and the disk-check mark cleared.
+> 没有任何损坏。已重置 Windows 日志并清除磁盘检查标记。
+= The file system structures were repaired.
+> 已修复文件系统结构。
+= Windows will run a full disk check on this drive the next time it is connected to a PC. Let it finish.
+> 下次接到电脑时，Windows 会对这个磁盘进行完整的磁盘检查。请让它运行完毕。
+= First Aid could not repair $1.
+> “急救”无法修复“$1”。
+= Connect it to a Windows PC and run 'chkdsk /f' on it. Details are in the log ($1).
+> 请把它接到 Windows 电脑上运行“chkdsk /f”。详细信息见日志（$1）。
+
+# ---- rename, erase
+= A drive name is 1 to 32 characters, without / : , and without a space at either end.
+> 磁盘名称为 1 到 32 个字符，不能包含 / : , 且首尾不能有空格。
+= Could not rename $1.
+> 无法重新命名“$1”。
+= If Windows left the drive hibernated, it has to be shut down fully first (see: ntfsrw check).
+> 如果 Windows 让磁盘处于休眠状态，需要先将 Windows 完全关机（参见：ntfsrw check）。
+= $1 is now called $2 (read back from the drive and checked).
+> “$1”现在名为“$2”（已从磁盘读回并核对）。
+= No external volume called '$1' that can be erased. Only volumes on external drives are accepted (NTFS, ExFAT, FAT or Mac OS Extended).
+> 没有名为“$1”且可以抹掉的外置宗卷。只接受外置磁盘上的宗卷（NTFS、ExFAT、FAT 或 Mac OS 扩展）。
+= $1 is on an internal disk — refused.
+> $1 位于内置磁盘上，已拒绝。
+= Refusing to erase without confirmation (add --yes).
+> 未经确认不会抹掉（请加上 --yes）。
+= Everything on "$1" ($2, $3, $4) will be erased.
+> “$1”（$2，$3，$4）上的所有内容都将被抹掉。
+= Type ERASE to go on:
+> 键入 ERASE 以继续：
+= Nothing was changed.
+> 未做任何更改。
+= Could not prepare $1.
+> 无法准备 $1。
+= Formatting failed.
+> 格式化失败。
+= The new volume could not be read back.
+> 无法读回新宗卷。
+= $1 is ready: an empty NTFS drive of $2.
+> “$1”已就绪：$2 的空白 NTFS 磁盘。
+
+# ---- search, speed test
+= The search tool is not installed — install the current version first.
+> 尚未安装搜索工具，请先安装当前版本。
+= Make the drive writable first: ntfsrw mount $1
+> 请先将磁盘设为可写入：ntfsrw mount $1
+= The speed test needs the NTFS Drives app.
+> 速度测试需要 NTFS Drives App。
+= Testing $1 — about half a minute. Test files are removed afterwards.
+> 正在测试“$1”，大约需要半分钟。测试文件随后会被移除。
+
+# ---- BitLocker
+= BitLocker password for $1 (Return to use a recovery key): 
+> “$1”的 BitLocker 密码（按回车键改用恢复密钥）： 
+= 48-digit recovery key: 
+> 48 位恢复密钥： 
+= That volume is not BitLocker-encrypted.
+> 该卷未使用 BitLocker 加密。
+= That key did not unlock $1.
+> 该密钥无法解锁“$1”。
+= $1 is locked by BitLocker. Unlock it with: ntfsrw unlock $2
+> “$1”已被 BitLocker 锁定。请使用以下命令解锁：ntfsrw unlock $2
+= $1 is not a BitLocker drive — use 'ntfsrw mount $2' instead.
+> “$1”不是 BitLocker 磁盘——请改用 'ntfsrw mount $2'。
+= $1 is not a BitLocker drive.
+> “$1”不是 BitLocker 磁盘。
+= Could not unlock $1.
+> 无法解锁“$1”。
+= $1 unlocked.
+> “$1”已解锁。

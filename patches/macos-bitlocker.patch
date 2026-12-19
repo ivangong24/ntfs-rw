@@ -1,0 +1,245 @@
+--- a/libntfs-3g/unix_io.c
++++ b/libntfs-3g/unix_io.c
+@@ -151,6 +151,7 @@
+ 	s64 pos;	/* file position emulated for seek/read/write */
+ 	s64 bs;		/* sector size of the raw device */
+ 	s64 size;	/* size of the raw device in bytes */
++	void *bde;	/* BitLocker (dislocker) context, or NULL — see below */
+ 
+ 	pthread_mutex_t lock;
+ 	pthread_cond_t ra_work, ra_done, wb_work, wb_done;
+@@ -178,6 +179,128 @@
+ #define DEV_PRIV(dev)	((struct unix_io_private *)dev->d_private)
+ #define DEV_IS_RAW(dev)	(DEV_PRIV(dev)->raw)
+ 
++/*
++ * BitLocker support (macOS).
++ *
++ * When the environment variable NTFS3G_BDE is set the device holds a
++ * BitLocker-encrypted NTFS volume. The open-source dislocker library unlocks
++ * it with the password the user gave (a user password in NTFS3G_BDE_PASSWORD,
++ * or a 48-digit recovery key in NTFS3G_BDE_RECOVERY) and presents a decrypted
++ * view of the volume; every read and write below goes through it, so the rest
++ * of ntfs-3g sees an ordinary NTFS volume and nothing on disk is left in the
++ * clear. NTFS3G_BDE_OFFSET gives the volume's byte offset within the device
++ * (0 for a real BitLocker partition). dislocker opens the device itself; our
++ * own fd is kept only for the advisory lock and for fsync. dislock()/enlock()
++ * are serialised with a mutex, since ntfs-3g may call in from several threads.
++ */
++#include <dislocker/dislocker.h>
++#include <dislocker/config.h>
++#include <dislocker/return_values.h>
++#include <dislocker/inouts/inouts.h>
++
++struct bde_io {
++	dis_context_t ctx;
++	pthread_mutex_t lock;
++};
++
++#define DEV_IS_BDE(dev)	(DEV_PRIV(dev)->bde != NULL)
++#define DEV_BDE(dev)	((struct bde_io *)DEV_PRIV(dev)->bde)
++
++/* Unlock the BitLocker volume on `path`. On success returns the context and
++ * stores the decrypted volume size in *size; on failure returns NULL. */
++static struct bde_io *bde_start(const char *path, int flags, s64 *size)
++{
++	struct bde_io *b;
++	const char *pw = getenv("NTFS3G_BDE_PASSWORD");
++	const char *rp = getenv("NTFS3G_BDE_RECOVERY");
++	const char *soff = getenv("NTFS3G_BDE_OFFSET");
++	off_t offset = soff ? (off_t)strtoll(soff, NULL, 10) : 0;
++	int one = 1, ro = ((flags & O_RDWR) != O_RDWR);
++	DIS_LOGS quiet = L_QUIET;
++
++	b = ntfs_calloc(sizeof(*b));
++	if (!b)
++		return NULL;
++	b->ctx = dis_new();
++	if (!b->ctx) {
++		free(b);
++		return NULL;
++	}
++	dis_setopt(b->ctx, DIS_OPT_VERBOSITY, &quiet);
++	dis_setopt(b->ctx, DIS_OPT_LOG_FILE_PATH, "/dev/null");
++	dis_setopt(b->ctx, DIS_OPT_VOLUME_PATH, path);
++	dis_setopt(b->ctx, DIS_OPT_VOLUME_OFFSET, &offset);
++	dis_setopt(b->ctx, DIS_OPT_READ_ONLY, &ro);
++	if (rp && *rp) {
++		dis_setopt(b->ctx, DIS_OPT_USE_RECOVERY_PASSWORD, &one);
++		dis_setopt(b->ctx, DIS_OPT_SET_RECOVERY_PASSWORD, rp);
++	} else if (pw) {
++		dis_setopt(b->ctx, DIS_OPT_USE_USER_PASSWORD, &one);
++		dis_setopt(b->ctx, DIS_OPT_SET_USER_PASSWORD, pw);
++	} else {
++		dis_setopt(b->ctx, DIS_OPT_USE_CLEAR_KEY, &one);
++	}
++	if (dis_initialize(b->ctx) != DIS_RET_SUCCESS) {
++		dis_destroy(b->ctx);
++		free(b);
++		errno = EACCES;		/* wrong password, or not readable */
++		return NULL;
++	}
++	pthread_mutex_init(&b->lock, NULL);
++	*size = (s64)dis_inouts_volume_size(b->ctx);
++	return b;
++}
++
++static void bde_stop(struct bde_io *b)
++{
++	if (!b)
++		return;
++	pthread_mutex_lock(&b->lock);
++	dis_destroy(b->ctx);
++	pthread_mutex_unlock(&b->lock);
++	pthread_mutex_destroy(&b->lock);
++	free(b);
++}
++
++static s64 bde_pread(struct unix_io_private *p, void *buf, s64 count, s64 offset)
++{
++	struct bde_io *b = p->bde;
++	int r;
++
++	if (count <= 0)
++		return count;
++	if (offset + count > p->size)			/* clamp to the volume */
++		count = p->size - offset;
++	if (count <= 0)
++		return 0;
++	pthread_mutex_lock(&b->lock);
++	r = dislock(b->ctx, (uint8_t *)buf, (off_t)offset, (size_t)count);
++	pthread_mutex_unlock(&b->lock);
++	if (r < 0) {
++		errno = -r;
++		return -1;
++	}
++	return r;
++}
++
++static s64 bde_pwrite(struct unix_io_private *p, const void *buf, s64 count,
++		s64 offset)
++{
++	struct bde_io *b = p->bde;
++	int r;
++
++	if (count <= 0)
++		return count;
++	pthread_mutex_lock(&b->lock);
++	r = enlock(b->ctx, (uint8_t *)(uintptr_t)buf, (off_t)offset, (size_t)count);
++	pthread_mutex_unlock(&b->lock);
++	if (r < 0) {
++		errno = -r;
++		return -1;
++	}
++	return r;
++}
++
+ /* Transfer a sector-aligned range, coping with short transfers. */
+ static s64 raw_aligned_io(int fd, void *buf, s64 count, s64 offset, int wr)
+ {
+@@ -1046,7 +1169,18 @@
+ 		goto err_out;
+ 	}
+ #if defined(__APPLE__) || defined(__DARWIN__)
+-	if (raw) {
++	if (getenv("NTFS3G_BDE")) {
++		s64 bsize = 0;
++		struct bde_io *b = bde_start(dev->d_name, flags, &bsize);
++
++		if (!b) {
++			err = errno ? errno : EACCES;
++			close(DEV_FD(dev));
++			goto err_out;
++		}
++		DEV_PRIV(dev)->bde = b;
++		DEV_PRIV(dev)->size = bsize;
++	} else if (raw) {
+ 		u32 bs = 0;
+ 		u64 blocks = 0;
+ 
+@@ -1136,7 +1270,13 @@
+ 		return -1;
+ 	}
+ #if defined(__APPLE__) || defined(__DARWIN__)
+-	if (DEV_IS_RAW(dev)) {
++	if (DEV_IS_BDE(dev)) {
++		if (NDevDirty(dev))
++			(void)ntfs_fsync(DEV_FD(dev));
++		NDevClearDirty(dev);
++		bde_stop(DEV_BDE(dev));
++		DEV_PRIV(dev)->bde = NULL;
++	} else if (DEV_IS_RAW(dev)) {
+ 		int werr = raw_flush(DEV_PRIV(dev));
+ 
+ 		raw_shutdown(DEV_PRIV(dev));
+@@ -1186,7 +1326,7 @@
+ 		int whence)
+ {
+ #if defined(__APPLE__) || defined(__DARWIN__)
+-	if (DEV_IS_RAW(dev)) {
++	if (DEV_IS_RAW(dev) || DEV_IS_BDE(dev)) {
+ 		struct unix_io_private *p = DEV_PRIV(dev);
+ 		s64 pos;
+ 
+@@ -1221,6 +1361,13 @@
+ 		s64 count)
+ {
+ #if defined(__APPLE__) || defined(__DARWIN__)
++	if (DEV_IS_BDE(dev)) {
++		s64 n = bde_pread(DEV_PRIV(dev), buf, count, DEV_PRIV(dev)->pos);
++
++		if (n > 0)
++			DEV_PRIV(dev)->pos += n;
++		return n;
++	}
+ 	if (DEV_IS_RAW(dev)) {
+ 		s64 n = raw_pread(dev, buf, count, DEV_PRIV(dev)->pos);
+ 
+@@ -1251,6 +1398,13 @@
+ 	}
+ 	NDevSetDirty(dev);
+ #if defined(__APPLE__) || defined(__DARWIN__)
++	if (DEV_IS_BDE(dev)) {
++		s64 n = bde_pwrite(DEV_PRIV(dev), buf, count, DEV_PRIV(dev)->pos);
++
++		if (n > 0)
++			DEV_PRIV(dev)->pos += n;
++		return n;
++	}
+ 	if (DEV_IS_RAW(dev)) {
+ 		s64 n = raw_pwrite(dev, buf, count, DEV_PRIV(dev)->pos);
+ 
+@@ -1277,6 +1431,8 @@
+ 		s64 count, s64 offset)
+ {
+ #if defined(__APPLE__) || defined(__DARWIN__)
++	if (DEV_IS_BDE(dev))
++		return bde_pread(DEV_PRIV(dev), buf, count, offset);
+ 	if (DEV_IS_RAW(dev))
+ 		return raw_pread(dev, buf, count, offset);
+ #endif
+@@ -1303,6 +1459,8 @@
+ 	}
+ 	NDevSetDirty(dev);
+ #if defined(__APPLE__) || defined(__DARWIN__)
++	if (DEV_IS_BDE(dev))
++		return bde_pwrite(DEV_PRIV(dev), buf, count, offset);
+ 	if (DEV_IS_RAW(dev))
+ 		return raw_pwrite(dev, buf, count, offset);
+ #endif
+@@ -1323,6 +1481,15 @@
+ 	
+ 	if (!NDevReadOnly(dev)) {
+ #if defined(__APPLE__) || defined(__DARWIN__)
++		if (DEV_IS_BDE(dev)) {
++			res = ntfs_fsync(DEV_FD(dev));
++			if (res)
++				ntfs_log_perror("Failed to sync device %s",
++						dev->d_name);
++			else
++				NDevClearDirty(dev);
++			return res;
++		}
+ 		if (DEV_IS_RAW(dev)) {
+ 			/*
+ 			 * Hand everything that is queued to the drive. Like

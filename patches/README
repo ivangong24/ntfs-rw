@@ -1,0 +1,53 @@
+macos-no-fuseblk.patch
+    Upstream ntfs-3g treats every block device as a Linux "fuseblk" mount and
+    refuses to mount one unless it runs as root. On macOS there is no fuseblk:
+    ntfs-3g opens the device itself and macFUSE only provides the mount point.
+    With the check skipped, ntfs-3g can run as the logged-in user (which the
+    FSKit backend needs) once ntfsrw-grant has handed over the device node.
+
+macos-volicon-env.patch
+    ntfs-3g only forwards a fixed set of options to libfuse, so macFUSE's
+    "volicon" option never reaches it and every volume gets the stock "FUSE"
+    icon. This reads the icon path from the NTFS3G_VOLICON environment variable
+    and passes it on. Nothing is written to the drive: libfuse serves the icon
+    as a virtual .VolumeIcon.icns.
+
+macos-hidden-flag.patch
+    Reports files that carry the Windows "hidden" attribute with the macOS
+    hidden flag, so Finder hides $RECYCLE.BIN, System Volume Information and
+    friends exactly as it does with Apple's read-only NTFS driver.
+
+macos-raw-device.patch
+    macOS's buffered block device (/dev/diskN) tops out at a few hundred MB/s
+    whatever the drive; the raw device (/dev/rdiskN) runs at the drive's speed
+    but only takes sector-aligned transfers and has no cache at all. With the
+    environment variable NTFS3G_RAW_DEVICE set, libntfs-3g's device layer
+    (unix_io.c) opens the raw device and adds what is then missing: a bounce
+    buffer for unaligned transfers, read-ahead for streaming reads (four
+    threads, so the drive gets four requests at a time), write-behind (two
+    threads), and a 16 MB cache of 4 KB blocks for the file system's own
+    structures. The rules that keep those consistent are in the comment at
+    the top of the patch. The helper threads start only once ntfs-3g serves
+    requests (ntfs_init), i.e. after it has gone into the background; mkntfs,
+    ntfsfix and friends never set the variable and are unaffected.
+    sync() hands everything queued to the drive, as fsync() on the buffered
+    device did; closing the device (unmount, eject) also flushes the drive's
+    own cache.
+    Test: tests/rawio-fuzz.sh.
+
+macos-bitlocker.patch
+    Lets the driver read and write a BitLocker-encrypted NTFS volume. With the
+    environment variable NTFS3G_BDE set, libntfs-3g's device layer (unix_io.c)
+    unlocks the volume with the open-source dislocker library, using the key in
+    NTFS3G_BDE_PASSWORD (a user password) or NTFS3G_BDE_RECOVERY (a 48-digit
+    recovery key), at the byte offset in NTFS3G_BDE_OFFSET (default 0). Every
+    read and write then goes through dislock()/enlock(), serialised by a mutex,
+    so the rest of ntfs-3g sees an ordinary NTFS volume and nothing is written
+    to the disk in the clear. It is one mount, like any other drive — no second
+    FUSE layer. The raw-device fast path (above) does not apply, since dislocker
+    opens its own file descriptor; BitLocker volumes use the buffered device.
+    dislocker + its crypto (Mbed TLS) are built as static libraries by
+    build-bde.sh and linked in; the ntfsbde tool detects a BitLocker volume and
+    verifies a key (in a forked child, since dislocker can abort on input it
+    dislikes) before ntfsrw mounts through this path.
+    Must be applied after macos-raw-device: it edits the same I/O code.

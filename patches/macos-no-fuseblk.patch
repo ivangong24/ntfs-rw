@@ -1,0 +1,11 @@
+--- a/src/ntfs-3g.c
++++ b/src/ntfs-3g.c
+@@ -4439,7 +4439,7 @@
+ 		goto err_out;
+ 	}
+ 
+-#if !(defined(__sun) && defined (__SVR4))
++#if !(defined(__sun) && defined (__SVR4)) && !defined(__APPLE__)
+ 	/* Always use fuseblk for block devices unless it's surely missing. */
+ 	if (S_ISBLK(sbuf.st_mode) && (fstype != FSTYPE_FUSE))
+ 		ctx->blkdev = TRUE;

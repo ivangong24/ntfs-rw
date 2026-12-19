@@ -1,0 +1,49 @@
+#!/bin/bash
+# ntfsrw-grant — root helper for ntfsrw.
+#
+# Hands the invoking user ownership of ONE device node so ntfs-3g can run
+# unprivileged, or takes it back. It refuses anything that is not an external
+# NTFS (or ExFAT) volume, so it cannot be used to open the internal disk.
+#
+#   sudo ntfsrw-grant grant  diskNsM
+#   sudo ntfsrw-grant revoke diskNsM
+#
+# macOS resets the ownership by itself whenever the drive is re-attached.
+
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+die() { echo "ntfsrw-grant: $1" >&2; exit "${2:-1}"; }
+
+[ "$(id -u)" -eq 0 ] || die "must be run through sudo" 77
+[ $# -eq 2 ] || die "usage: ntfsrw-grant grant|revoke diskNsM" 64
+
+action="$1"; id="$2"
+case "$action" in grant|revoke) ;; *) die "unknown action" 64 ;; esac
+[[ "$id" =~ ^disk[0-9]+(s[0-9]+)?$ ]] || die "bad device identifier" 64
+
+uid="${SUDO_UID:-}"
+[[ "$uid" =~ ^[0-9]+$ ]] && [ "$uid" -ne 0 ] || die "cannot tell which user asked" 64
+
+plist=$(diskutil info -plist "$id" 2>/dev/null) || die "no such device: $id" 66
+get() { printf '%s' "$plist" | plutil -extract "$1" raw -o - - 2>/dev/null; }
+
+[ "$(get Internal)" = false ]        || die "$id is an internal disk — refused" 77
+[ "$(get OSInternalMedia)" = false ] || die "$id is an internal disk — refused" 77
+[ "$(get SystemImage)" != true ]     || die "$id is a system image — refused" 77
+# NTFS, or ExFAT about to be erased as NTFS ("ntfsrw format"). ExFAT has no
+# permissions of its own, so this opens nothing the user could not read anyway.
+case "$(get FilesystemType)" in
+    ntfs|exfat) ;;
+    *) die "$id is not an NTFS or ExFAT volume — refused" 77 ;;
+esac
+
+owner="$uid"; [ "$action" = revoke ] && owner=0
+
+for node in "/dev/$id" "/dev/r$id"; do
+    [ -L "$node" ] && die "$node is a symlink — refused" 77
+    { [ -b "$node" ] || [ -c "$node" ]; } || die "$node is not a device node" 66
+    chown "$owner":operator "$node" || die "chown $node failed"
+    chmod 640 "$node" || die "chmod $node failed"
+done

@@ -1,0 +1,26 @@
+--- a/src/ntfs-3g.c
++++ b/src/ntfs-3g.c
+@@ -4277,6 +4277,23 @@
+ 	if (ctx->debug)
+ 		if (fuse_opt_add_arg(&args, "-odebug") == -1)
+ 			goto err;
++#ifdef __APPLE__
++	{
++		/* Custom volume icon, served by libfuse's volicon module. */
++		const char *icon = getenv("NTFS3G_VOLICON");
++
++		if (icon && *icon && !strchr(icon, ',')) {
++			char ibuf[1100];
++			int ilen;
++
++			ilen = snprintf(ibuf, sizeof(ibuf), "-ovolicon=%s", icon);
++			if ((ilen < 0)
++			    || (ilen >= (int)sizeof(ibuf))
++			    || (fuse_opt_add_arg(&args, ibuf) == -1))
++				goto err;
++		}
++	}
++#endif
+ 	
+ 	fh = fuse_new(ctx->fc, &args , &ntfs_3g_ops, sizeof(ntfs_3g_ops), NULL);
+ 	if (!fh)
