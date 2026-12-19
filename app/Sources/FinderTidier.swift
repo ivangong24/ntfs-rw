@@ -1,15 +1,19 @@
 // Finder opens macFUSE volumes the way it opens disk images: a bare window with
 // no sidebar, in icon view. The CLI normally prevents that by putting a Finder
 // settings file on the drive, which Finder reads when the drive is mounted. This
-// is the fallback for windows where that file is not in effect (a drive that
-// carries its own .DS_Store, or a window opened before the file was written):
-// while a writable drive is connected and Finder is in front, it looks once a
-// second for a newly opened bare window of the drive and gives it the look of
-// an ordinary folder window. Each window is adjusted once.
+// is the fallback for a drive that carries a .DS_Store of its own, which the CLI
+// leaves alone (it notes such a drive in its state folder, see finder_settings
+// in ntfsrw): while such a drive is writable and Finder is in front, it looks
+// once a second for a newly opened bare window of the drive and gives it the
+// look of an ordinary folder window. Each window is adjusted once.
+//
+// Nothing runs while Finder is not in front, and nothing is asked of Finder
+// unless such a drive is connected: for most drives this never does anything.
 
 import AppKit
 
 final class FinderTidier {
+    private static let finder = "com.apple.finder"
     private let store: DriveStore
     private var timer: Timer?
     private var handled = ""          // ids of windows already adjusted
@@ -20,10 +24,23 @@ final class FinderTidier {
     init(store: DriveStore) { self.store = store }
 
     func start() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.finderInFront(app?.bundleIdentifier == Self.finder)
+        }
+        finderInFront(NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.finder)
+    }
+
+    private func finderInFront(_ inFront: Bool) {
+        timer?.invalidate()
+        timer = nil
+        guard inFront, !refused else { return }
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
         t.tolerance = 0.2
         RunLoop.main.add(t, forMode: .common)
         timer = t
+        tick()
     }
 
     /// The view the user has set as Finder's default, in AppleScript terms.
@@ -36,11 +53,18 @@ final class FinderTidier {
         }
     }
 
+    /// Mount points of the writable drives whose windows Finder does not set up by itself.
+    private var roots: [String] {
+        let noted = NSHomeDirectory() + "/Library/Application Support/ntfs-rw/tidy/"
+        return store.drives
+            .filter { $0.state == .readWrite && !$0.mountPoint.isEmpty && FileManager.default.fileExists(atPath: noted + $0.id) }
+            .map(\.mountPoint)
+    }
+
     private func tick() {
         guard !running, !refused, UserDefaults.standard.bool(forKey: PrefKey.tidyFinder),
-              NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder",
               let script = Bundle.main.path(forResource: "TidyFinder", ofType: "applescript") else { return }
-        let roots = store.drives.filter { $0.state == .readWrite && !$0.mountPoint.isEmpty }.map(\.mountPoint)
+        let roots = self.roots
         guard !roots.isEmpty else { handled = ""; return }
 
         running = true
@@ -67,7 +91,7 @@ final class FinderTidier {
             } catch {}
             DispatchQueue.main.async {
                 if let ids { self.handled = ids }
-                if denied { self.refused = true }
+                if denied { self.refused = true; self.timer?.invalidate(); self.timer = nil }
                 self.running = false
             }
         }

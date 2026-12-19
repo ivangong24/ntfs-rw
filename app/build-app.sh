@@ -7,8 +7,16 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 B="$HERE/../.build"
 APP="$B/NTFS Drives.app"
 
-# Rebuilding changes the app's signature, and macOS then forgets the permissions
-# you gave it — so only rebuild when a source file is newer than the app.
+# The version is the command line tool's: it is written in one place, ntfsrw.
+VERSION=$(sed -n 's/^VERSION=//p' "$HERE/../ntfsrw" | head -1)
+[ -n "$VERSION" ] || { echo "No VERSION= line in ntfsrw" >&2; exit 1; }
+# a build number that grows with it: 0.8.2 → 802
+BUILD=$(printf '%s' "$VERSION" | awk -F. '{ print $1 * 10000 + $2 * 100 + $3 }')
+
+# Rebuilding an app that is signed "ad hoc" changes its identity, and macOS
+# then forgets the permissions you gave it — so only rebuild when a source file
+# is newer than the app. (With a signing certificate of your own the identity
+# stays the same from build to build: see tools/make-signing-cert.sh.)
 if [ -x "$APP/Contents/MacOS/NTFSDrives" ] &&
    [ -z "$(find "$HERE" "$HERE/../ntfsrw" "$HERE/../libexec" "$HERE/../share" "$B/stage" -type f \
            -newer "$APP/Contents/MacOS/NTFSDrives" 2>/dev/null)" ]; then
@@ -46,7 +54,7 @@ if [ -x "$B/stage/ntfs-3g" ] && [ -x "$B/stage/ntfsprobe" ]; then
     (cd "$P" && find . -type f ! -name stamp -exec shasum -a 256 {} + | sort -k2 | shasum -a 256 | cut -c1-16) >"$P/stamp"
 fi
 
-cat >"$APP/Contents/Info.plist" <<'EOF'
+cat >"$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -59,8 +67,8 @@ cat >"$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundleExecutable</key><string>NTFSDrives</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.8.1</string>
-    <key>CFBundleVersion</key><string>10</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>$BUILD</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>NSRemovableVolumesUsageDescription</key><string>NTFS Drives reads and writes your external NTFS drives.</string>
@@ -70,5 +78,17 @@ cat >"$APP/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-codesign --force --sign - "$APP" >/dev/null 2>&1
+# Sign with the certificate made by tools/make-signing-cert.sh if there is one
+# (or the one named in NTFSRW_SIGN_IDENTITY), otherwise ad hoc.
+SIGN="${NTFSRW_SIGN_IDENTITY:-}"
+if [ -z "$SIGN" ]; then
+    known=$(security find-identity -p codesigning ${NTFSRW_SIGN_KEYCHAIN:+"$NTFSRW_SIGN_KEYCHAIN"} 2>/dev/null || true)
+    case "$known" in *'"NTFS Drives Local Signing"'*) SIGN="NTFS Drives Local Signing" ;; esac
+fi
+if [ -n "$SIGN" ] && codesign --force --sign "$SIGN" ${NTFSRW_SIGN_KEYCHAIN:+--keychain "$NTFSRW_SIGN_KEYCHAIN"} "$APP" >/dev/null 2>&1; then
+    echo "Signed as: $SIGN"
+else
+    [ -z "$SIGN" ] || echo "Could not sign as \"$SIGN\"; signing ad hoc instead." >&2
+    codesign --force --sign - "$APP" >/dev/null 2>&1
+fi
 echo "Built $APP"

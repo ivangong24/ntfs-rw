@@ -21,7 +21,7 @@
 
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
-VERSION=0.8.1
+VERSION=0.8.2
 
 PREFIX="${NTFSRW_PREFIX:-/usr/local/ntfs-rw}"
 NTFS3G="$PREFIX/bin/ntfs-3g"
@@ -46,7 +46,7 @@ PREFS=com.ntfsrw.menu                       # settings written by the menu bar a
 APP_BIN="${NTFSRW_APP_BIN:-/Applications/NTFS Drives.app/Contents/MacOS/NTFSDrives}"
 
 QUIET=0          # 1 when run by the launch agent: no prompts, notify instead of print
-mkdir -p "$STATE/mounts" "$STATE/keep-ro" "$STATE/failed" "$STATE/issue" "$STATE/busy" 2>/dev/null
+mkdir -p "$STATE/mounts" "$STATE/keep-ro" "$STATE/failed" "$STATE/issue" "$STATE/busy" "$STATE/tidy" 2>/dev/null
 rm -rf "$STATE/bde" 2>/dev/null     # 0.8.0 kept BitLocker keys here while a drive was mounted; nothing does now
 
 # ---------- output ----------
@@ -82,12 +82,51 @@ err()  { printf '%s✗%s %s\n' "$R" "$N" "$(tx "$*")" >&2; }
 # A setting from the app's Settings window ($1 = key, $2 = value when never set).
 pref() { defaults read "$PREFS" "$1" 2>/dev/null || say "$2"; }
 
+# The log would otherwise grow for ever: past 1 MB only its newest 256 KB are
+# kept. They are written back into the same file, because the background agent
+# may have it open and goes on appending to it.
+trim_log() {
+    local t
+    [ -n "$(find "$LOG" -size +2048 2>/dev/null)" ] || return 0        # in blocks of 512 bytes
+    t=$(mktemp -t ntfsrw-log) || return 0
+    tail -c 262144 "$LOG" 2>/dev/null | sed 1d >"$t" && cat "$t" >"$LOG"
+    rm -f "$t"
+}
+logline() { trim_log; printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null; }
+
+# macFUSE registers its extensions with macOS anew on every mount (it has them
+# removed and put back), and macOS saves its list of extensions about ten
+# seconds after that list last changed. A mount that falls on that moment
+# loses the registration: the extension is removed, the save runs, and it is
+# never put back. macOS then no longer counts macFUSE as switched on, and every
+# later mount fails until the user switches it on again in System Settings
+# (seen twice on 2026-12-19, both times a mount 10 to 11 seconds after another;
+# macOS 27.3, macFUSE 5.5). So a mount never starts 8 to 15 seconds after
+# another of ours: it waits that moment out.
+mount_gap() {
+    local f="$STATE/mount-times" now t age wait keep
+    while :; do
+        now=$(date +%s); wait=0; keep=""
+        for t in $(cat "$f" 2>/dev/null); do
+            case "$t" in ''|*[!0-9]*) continue ;; esac
+            age=$((now - t))
+            [ $age -ge 0 ] && [ $age -lt 30 ] || continue
+            keep="$keep $t"
+            [ $age -ge 8 ] && [ $age -lt 15 ] && [ $((15 - age)) -gt $wait ] && wait=$((15 - age))
+        done
+        [ $wait -gt 0 ] || break
+        sleep $wait
+    done
+    printf '%s\n' $keep "$now" >"$f" 2>/dev/null
+}
+
 # Start the driver. With fastIO on (the default) it reads and writes through
 # the raw device (/dev/rdiskN), which on macOS is several times faster than the
 # buffered one. Switch off with: defaults write com.ntfsrw.menu fastIO -bool false
 run_driver() {   # $@ = ntfs-3g arguments
     local raw=""
     [ "$(pref fastIO 1)" = 1 ] && raw=1
+    mount_gap
     if [ -n "${BDE_KEY:-}" ]; then
         # BitLocker: decrypt through dislocker inside the driver (see the
         # macos-bitlocker patch). dislocker opens its own file descriptor, so
@@ -224,16 +263,23 @@ bde_prompt() {   # $1 = id, $2 = name
 # that way; each is confirmed by bde_detect.
 # NTFSRW_BDE_IDS: development aid, lets the tests use disk images.
 bde_ids() {
-    local id p
+    local id p internal fs content
     [ -x "$BDE" ] || return 0
+    # (partitions whose type in the listing already rules them out are not asked about)
     for id in $(diskutil list external physical 2>/dev/null | awk '
                 $NF ~ /^disk[0-9]+$/ { whole[$NF] = 1 }
-                $NF ~ /^disk[0-9]+s[0-9]+$/ { print $NF; sub(/s[0-9]+$/, "", $NF); parts[$NF] = 1 }
+                $NF ~ /^disk[0-9]+s[0-9]+$/ {
+                    id = $NF; sub(/s[0-9]+$/, "", $NF); parts[$NF] = 1
+                    if ($0 !~ /^ +[0-9]+: +(EFI|Microsoft Reserved|Apple_[A-Za-z_]+) /) print id
+                }
                 END { for (d in whole) if (!(d in parts)) print d }'); do
         p=$(disk_plist "$id") || continue
-        [ "$(pl_get "$p" Internal)" = false ] || continue
-        case "$(pl_get "$p" FilesystemType)" in ""|msdos|exfat) ;; *) continue ;; esac
-        case "$(pl_get "$p" Content)" in EFI|"Microsoft Reserved"|Apple_*|*_partition_scheme|*_partition_map) continue ;; esac
+        { IFS= read -r internal; IFS= read -r fs; IFS= read -r content; } <<EOF
+$(pl_fields "$p" Internal FilesystemType Content)
+EOF
+        [ "$internal" = false ] || continue
+        case "$fs" in ""|msdos|exfat) ;; *) continue ;; esac
+        case "$content" in EFI|"Microsoft Reserved"|Apple_*|*_partition_scheme|*_partition_map) continue ;; esac
         bde_detect "$id" && say "$id"
     done
     for id in ${NTFSRW_BDE_IDS:-}; do
@@ -257,7 +303,47 @@ notify() {
 
 pl_get() { printf '%s' "$1" | plutil -extract "$2" raw -o - - 2>/dev/null; }
 
-disk_plist() { diskutil info -plist "$1" 2>/dev/null; }
+# Several values of a plist ($1) at once: those of the top-level keys $2…, one
+# per line, an empty line for a key that is not there. plutil is started once
+# per value, which adds up when a list of drives is drawn; this reads the
+# plist as diskutil writes it, one key and one plain value per line.
+pl_fields() {
+    local p="$1"; shift
+    printf '%s\n' "$p" | awk -v want="$*" '
+        BEGIN { n = split(want, k, " ") }
+        /^\t<key>.*<\/key>$/ { key = $0; sub(/^\t<key>/, "", key); sub(/<\/key>$/, "", key); next }
+        key != "" {
+            v = $0
+            if (v == "\t<true/>") v = "true"
+            else if (v == "\t<false/>") v = "false"
+            else if (v == "\t<string/>") v = ""
+            else if (v ~ /^\t<(string|integer|real)>.*<\/(string|integer|real)>$/) {
+                sub(/^\t<[a-z]+>/, "", v); sub(/<\/[a-z]+>$/, "", v)
+            } else { key = ""; next }          # a list, a dictionary, data: not for this function
+            gsub(/&lt;/, "<", v); gsub(/&gt;/, ">", v); gsub(/&quot;/, "\"", v); gsub(/&apos;/, "\047", v)
+            gsub(/&amp;/, "\\&", v)
+            val[key] = v; key = ""
+        }
+        END { for (i = 1; i <= n; i++) print val[k[i]] }'
+}
+
+# What diskutil says about a volume. It takes 0.1 s to answer, so a command
+# that only looks (status) switches PLCACHE on and each volume is asked about
+# once in that run. Everything that changes a mount asks afresh every time.
+PLCACHE=""
+disk_plist() {
+    if [ -n "$PLCACHE" ]; then
+        if [ ! -s "$PLCACHE/$1" ]; then
+            diskutil info -plist "$1" >"$PLCACHE/$1" 2>/dev/null || { rm -f "$PLCACHE/$1"; return 1; }
+        fi
+        cat "$PLCACHE/$1"; return 0
+    fi
+    diskutil info -plist "$1" 2>/dev/null
+}
+plist_cache() {
+    PLCACHE=$(mktemp -d -t ntfsrw-pl) || { PLCACHE=""; return 0; }
+    trap 'rm -rf "$PLCACHE"' EXIT
+}
 
 # Device identifiers (diskN / diskNsM) of every external NTFS volume.
 ntfs_ids() {
@@ -359,14 +445,18 @@ grant_access() {
 # user's default view. A .DS_Store that is not one of ours is left alone.
 # Returns 10 if the file was created or replaced: Finder only honours it if it
 # was on the volume when the volume was mounted, so the caller mounts again.
-finder_settings() {   # $1 = mount point
+#
+# A drive that carries a .DS_Store of its own is noted in $STATE/tidy: only for
+# those does the app have to put Finder's windows right itself, as they open.
+finder_settings() {   # $1 = mount point, $2 = id
     local dir="$PREFIX/share/finder" mine=0 style t
+    rm -f "$STATE/tidy/$2"
     [ -d "$dir" ] || return 0
     if [ -e "$1/.DS_Store" ]; then
         for t in "$dir"/*.DS_Store; do
             cmp -s "$t" "$1/.DS_Store" && mine=1
         done
-        [ $mine = 1 ] || return 0
+        [ $mine = 1 ] || { : >"$STATE/tidy/$2"; return 0; }
     fi
     if [ "$(pref tidyFinder 1)" != 1 ]; then
         [ $mine = 1 ] && rm -f "$1/.DS_Store"
@@ -562,13 +652,13 @@ mount_one_locked() {   # id, diskutil plist, name, uuid
         # The first time a drive is used (or after the default Finder view has
         # changed) the Finder settings file is new, and Finder only reads it
         # when the volume is mounted: mount once more.
-        if [ $i = 2 ] || finder_settings "$mp"; then break; fi
+        if [ $i = 2 ] || finder_settings "$mp" "$id"; then break; fi
         unmount_rw "$id" >/dev/null 2>&1 || break
     done
 
     if [ $rc -ne 0 ]; then
         out=$(cat "$errf"); rm -f "$errf"
-        printf '%s\n' "$(date '+%F %T') mount $id failed rc=$rc: $out" >>"$LOG" 2>/dev/null
+        logline "mount $id failed rc=$rc: $out"
         err "Could not mount $name read-write."
         explain_failure "$out" "$rc" >&2
         classify_failure "$out" "$rc" >"$STATE/issue/$key"
@@ -584,6 +674,12 @@ mount_one_locked() {   # id, diskutil plist, name, uuid
     fi
     rm -f "$errf"
     printf '%s' "$mp" >"$STATE/mounts/$id"
+    # a speed test that was cut short (the Mac went down, the app was killed)
+    # left its folder of test files behind: up to 8 GB, and hidden
+    for i in "$mp"/.ntfsrw-speedtest-*; do
+        [ -d "$i" ] || continue
+        kill -0 "${i##*-}" 2>/dev/null || rm -rf "$i"
+    done
     rm -f "$STATE/issue/$key"
     [ -n "$uuid" ] && rm -f "$STATE/failed/$uuid"
     ok "$name is writable at $mp"
@@ -607,7 +703,7 @@ unmount_rw() {
         kill -0 "$pid" 2>/dev/null &&
             { err "ntfs-3g is still writing to $id — do not unplug yet."; return 1; }
     fi
-    rm -f "$STATE/mounts/$id"
+    rm -f "$STATE/mounts/$id" "$STATE/tidy/$id"
     return 0
 }
 
@@ -617,50 +713,62 @@ unmount_rw() {
 # id, name, bytes, rw|ro|unmounted, mount point, volume uuid, policy (rw|ro),
 # what kept it from becoming writable (hibernated|corrupt|… or empty)
 cmd_status_tsv() {
-    local id p name mp state uuid policy issue
+    local id p name mp cur state uuid size policy issue
+    plist_cache
     for id in $(ntfs_ids); do
         p=$(disk_plist "$id")
-        name=$(pl_get "$p" VolumeName); [ -n "$name" ] || name="Untitled"
+        { IFS= read -r name; IFS= read -r cur; IFS= read -r uuid; IFS= read -r size; } <<EOF
+$(pl_fields "$p" VolumeName MountPoint VolumeUUID TotalSize)
+EOF
+        [ -n "$name" ] || name="Untitled"
         if mp=$(rw_mountpoint "$id"); then state=rw
         else
-            mp=$(pl_get "$p" MountPoint)
+            mp="$cur"
             if [ -n "$mp" ]; then state=ro; else state=unmounted; fi
         fi
-        uuid=$(pl_get "$p" VolumeUUID); policy=rw
+        policy=rw
         [ -n "$uuid" ] && [ -e "$STATE/keep-ro/$uuid" ] && policy=ro
         issue=""
         [ "$state" != rw ] && [ -f "$STATE/issue/${uuid:-$id}" ] && issue=$(cat "$STATE/issue/${uuid:-$id}")
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$(pl_get "$p" TotalSize)" "$state" "$mp" "$uuid" "$policy" "$issue"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$size" "$state" "$mp" "$uuid" "$policy" "$issue"
     done
     # BitLocker drives: macOS cannot read them, so they are never in ntfs_ids.
     # They show as "locked" until unlocked, then "rw"; the issue column carries
     # "bitlocker" so the app can offer Unlock and draw a lock badge.
     for id in $(bde_ids); do
         p=$(disk_plist "$id")
-        name=$(pl_get "$p" VolumeName); [ -n "$name" ] || name="BitLocker drive"
-        uuid=$(pl_get "$p" VolumeUUID)
+        { IFS= read -r name; IFS= read -r uuid; IFS= read -r size; } <<EOF
+$(pl_fields "$p" VolumeName VolumeUUID TotalSize)
+EOF
+        [ -n "$name" ] || name="BitLocker drive"
         if mp=$(rw_mountpoint "$id"); then state=rw; else mp=""; state=locked; fi
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$(pl_get "$p" TotalSize)" "$state" "$mp" "$uuid" rw bitlocker
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$size" "$state" "$mp" "$uuid" rw bitlocker
     done
 }
 
 cmd_status() {
-    local ids id p name size mp state
+    local ids locked id p name size mp cur state c
     [ "${1:-}" = --tsv ] && { cmd_status_tsv; return; }
-    ids=$(ntfs_ids)
-    if [ -z "$ids" ]; then msg "No NTFS drives are plugged in."; return 0; fi
+    plist_cache
+    ids=$(ntfs_ids); locked=$(bde_ids)
+    if [ -z "$ids$locked" ]; then msg "No NTFS drives are plugged in."; return 0; fi
     printf '%s%-22s %-10s %-9s %-12s %s%s\n' "$B" NAME DEVICE SIZE ACCESS LOCATION "$N"
-    for id in $ids; do
+    for id in $ids $locked; do
         p=$(disk_plist "$id")
-        name=$(pl_get "$p" VolumeName); [ -n "$name" ] || name="(no name)"
-        size=$(pl_get "$p" TotalSize)
-        size=$(awk -v b="${size:-0}" 'BEGIN{ if (b>=1e12) printf "%.1f TB", b/1e12; else printf "%.0f GB", b/1e9 }')
-        if mp=$(rw_mountpoint "$id"); then state="${G}read-write${N}"
+        { IFS= read -r name; IFS= read -r cur; IFS= read -r size; } <<EOF
+$(pl_fields "$p" VolumeName MountPoint TotalSize)
+EOF
+        size=$(awk -v b="${size:-0}" 'BEGIN{ if (b>=1e12) printf "%.1f TB", b/1e12; else if (b>=1e9) printf "%.0f GB", b/1e9; else printf "%.0f MB", b/1e6 }')
+        if mp=$(rw_mountpoint "$id"); then c="$G"; state=read-write
         else
-            mp=$(pl_get "$p" MountPoint)
-            if [ -n "$mp" ]; then state="${Y}read-only${N} "; else state="not mounted"; mp="-"; fi
+            case " $(echo $locked) " in
+                *" $id "*) name="${name:-BitLocker drive}"; c="$Y"; state=locked; mp="- (BitLocker: ntfsrw unlock $id)" ;;
+                *)  mp="$cur"
+                    if [ -n "$mp" ]; then c="$Y"; state=read-only; else c=""; state="not mounted"; mp="-"; fi ;;
+            esac
         fi
-        printf '%-22s %-10s %-9s %-12s %s\n' "$name" "$id" "$size" "$state" "$mp"
+        [ -n "$name" ] || name="(no name)"
+        printf '%-22s %-10s %-9s %s%-12s%s %s\n' "$name" "$id" "$size" "$c" "$state" "$N" "$mp"
     done
 }
 
@@ -718,9 +826,18 @@ cmd_policy() {
 }
 
 cmd_eject() {
-    local ids id p name parent rc=0 done_parents=" "
+    local ids id f p name parent rc=0 done_parents=" "
     ids=$(targets "${1:-}") || return 1
-    [ -n "$ids" ] || { msg "No NTFS drives are plugged in."; return 0; }
+    if [ -z "${1:-}" ]; then
+        # "all" is also every drive we have mounted that is not on that list: an unlocked BitLocker drive
+        for f in "$STATE/mounts"/*; do
+            [ -f "$f" ] || continue
+            id=$(basename "$f")
+            case " $(echo $ids) " in *" $id "*) continue ;; esac
+            rw_mountpoint "$id" >/dev/null && ids="$ids $id"
+        done
+    fi
+    [ -n "$(echo $ids)" ] || { msg "No NTFS drives are plugged in."; return 0; }
     for id in $ids; do
         p=$(disk_plist "$id"); name=$(pl_get "$p" VolumeName); parent=$(pl_get "$p" ParentWholeDisk)
         [ -n "$parent" ] || parent="$id"
@@ -745,6 +862,7 @@ cmd_automount() {   # [diskNsM]
     local only="${1:-}" id ids p uuid="" f i got=0
     AUTOLOCK="$STATE/automount.lock"         # global: the EXIT trap runs after this function's locals are gone
     QUIET=1
+    trim_log
     exec >>"$LOG" 2>&1
     if [ -n "$only" ]; then
         printf '%s' "$only" | grep -Eq '^disk[0-9]+(s[0-9]+)?$' || return 64
@@ -1012,7 +1130,7 @@ examine() {
         esac
     fi
     out=$("$NTFSFIX" -n "$dev" 2>&1); rc=$?
-    printf '%s\n' "$(date '+%F %T') check $id rc=$rc: $out" >>"$LOG" 2>/dev/null
+    logline "check $id rc=$rc: $out"
     if [ $rc -eq 0 ] && ! printf '%s' "$out" | grep -qiE 'FAILED|corrupt|differ|error'; then
         printf 'ok\tstructure\tThe master file table, its backup copy and the boot sector agree.\n'
     else
@@ -1084,7 +1202,7 @@ cmd_repair() {   # X [--discard-hibernation]
             return 3
         fi
         # the driver removes the hibernation file itself when asked to
-        printf '%s\n' "$(date '+%F %T') repair $id: discarding hibernation" >>"$LOG" 2>/dev/null
+        logline "repair $id: discarding hibernation"
         rm -f "$STATE/busy/$id"
         [ -n "$uuid" ] && rm -f "$STATE/failed/$uuid"
         NTFSRW_EXTRA_OPTS="${NTFSRW_EXTRA_OPTS:+$NTFSRW_EXTRA_OPTS,}remove_hiberfile" mount_one "$id" || return 1
@@ -1104,7 +1222,7 @@ cmd_repair() {   # X [--discard-hibernation]
         [ $rc -eq 0 ] && { ok "The file system structures were repaired."
             warn "Windows will run a full disk check on this drive the next time it is connected to a PC. Let it finish."; }
     fi
-    printf '%s\n' "$(date '+%F %T') repair $id rc=$rc: $out" >>"$LOG" 2>/dev/null
+    logline "repair $id rc=$rc: $out"
     if [ $rc -ne 0 ]; then
         err "First Aid could not repair $name."
         msg "Connect it to a Windows PC and run 'chkdsk /f' on it. Details are in the log ($LOG)." >&2
@@ -1195,7 +1313,7 @@ cmd_format() {   # X NEWNAME [--yes]
     off=$(pl_get "$p" PartitionMapPartitionOffset); bs=$(pl_get "$p" DeviceBlockSize)
     case "$bs" in ''|*[!0-9]*) bs=512 ;; esac; case "$off" in ''|*[!0-9]*) off=0 ;; esac
     out=$("$MKNTFS" -Q -F -L "$new" -s "$bs" -p $((off / bs)) -H 255 -S 63 "/dev/$id" 2>&1); rc=$?
-    printf '%s\n' "$(date '+%F %T') format $id as '$new' rc=$rc: $(printf '%s' "$out" | tail -3)" >>"$LOG" 2>/dev/null
+    logline "format $id as '$new' rc=$rc: $(printf '%s' "$out" | tail -3)"
     [ $rc -eq 0 ] || { fail "Formatting failed." "$(printf '%s' "$out" | tail -2 | tr '\n' ' ')"; return 1; }
     [ "$("$NTFSLABEL" "/dev/$id" 2>/dev/null)" = "$new" ] || { fail "The new volume could not be read back."; return 1; }
     rm -f "$STATE/issue/$id"
@@ -1207,7 +1325,7 @@ cmd_format() {   # X NEWNAME [--yes]
 
 # key <TAB> value lines about one drive
 cmd_info_tsv() {   # id
-    local id="$1" p parent pp mp state k v dev nt
+    local id="$1" p parent pp mp state k v dev nt granted=0
     p=$(disk_plist "$id") || return 1
     parent=$(pl_get "$p" ParentWholeDisk); pp=$(disk_plist "${parent:-$id}")
     if mp=$(rw_mountpoint "$id"); then state=rw
@@ -1228,13 +1346,19 @@ cmd_info_tsv() {   # id
         esac
     done
     # NTFS's own details, when the device can be read without disturbing anything
-    dev="/dev/$id"; [ -r "$dev" ] || sudo -n "$GRANT" grant "$id" 2>/dev/null
-    if [ -r "$dev" ] && nt=$("$NTFSINFO" -f -m "$dev" 2>/dev/null); then
+    # (access to the device is given back afterwards, unless a mount has begun meanwhile)
+    # Read through the raw device: the other one is "busy" for as long as macOS
+    # has the volume mounted, read-only included.
+    dev="/dev/$id"
+    [ -r "/dev/r$id" ] || { sudo -n "$GRANT" grant "$id" 2>/dev/null && granted=1; }
+    if [ -r "/dev/r$id" ] && nt=$(NTFS3G_RAW_DEVICE=1 "$NTFSINFO" -f -m "$dev" 2>/dev/null); then
         printf '%s\n' "$nt" | awk -F': ' '
             /Volume Version/ { printf "ntfsversion\t%s\n", $2 }
             /Cluster Size/   { printf "cluster\t%s\n", $2 }
             /Volume Flags/   { split($2, f, " "); printf "dirty\t%s\n", (substr(f[1], length(f[1])) ~ /[13579bdfBDF]/) ? "yes" : "no" }'
     fi
+    [ $granted = 1 ] && [ ! -d "$STATE/mounting.$id" ] && ! rw_mountpoint "$id" >/dev/null &&
+        sudo -n "$GRANT" revoke "$id" 2>/dev/null
     [ -f "$STATE/issue/$(pl_get "$p" VolumeUUID)" ] && [ "$state" != rw ] &&
         printf 'issue\t%s\n' "$(cat "$STATE/issue/$(pl_get "$p" VolumeUUID)")"
     return 0
@@ -1286,7 +1410,8 @@ cmd_stale() {
         [ -n "$mp" ] && is_mounted "$mp" && { umount -f "$mp" 2>/dev/null || diskutil unmount force "$mp" >/dev/null 2>&1; }
         [ -n "$pid" ] && { sleep 1; kill "$pid" 2>/dev/null; }
         rm -f "$f"
-        printf '%s\n' "$(date '+%F %T') $id ($mp) disappeared while mounted read-write" >>"$LOG" 2>/dev/null
+        rm -f "$STATE/tidy/$id"
+        logline "$id ($mp) disappeared while mounted read-write"
         say "$(basename "${mp:-$id}")"
     done
 }
@@ -1377,6 +1502,9 @@ cmd_unlock() {   # $1 = name/id, $2 = --recovery (optional)
 }
 
 usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# tests/cli.sh reads this file for its functions, and stops here
+if [ -n "${NTFSRW_LIB:-}" ]; then return 0 2>/dev/null || true; fi
 
 case "${1:-}" in
     "")                cmd_mount; rc=$?; say; cmd_status; exit $rc ;;

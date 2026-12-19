@@ -188,8 +188,17 @@ struct StatusSettings: View {
         guard Ask.confirm(title: L("Remove NTFS Drives from this Mac?"),
                           message: L("Your NTFS drives are ejected first. Afterwards macOS opens them read-only again. You will be asked for your Mac password."),
                           button: L("Uninstall")) else { return }
-        store.uninstall { removed in
-            guard removed else { return }
+        store.uninstall { removed, problem in
+            guard removed else {
+                if let problem {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = L("NTFS Drives was not removed")
+                    alert.informativeText = problem
+                    alert.runModal()
+                }
+                return
+            }
             let alert = NSAlert()
             alert.messageText = L("NTFS Drives was removed")
             alert.informativeText = L("Drag NTFS Drives from the Applications folder to the Trash to finish. macFUSE was left installed; it can be removed in System Settings → General → Login Items & Extensions, or with its own uninstaller.")

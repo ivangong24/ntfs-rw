@@ -592,11 +592,27 @@ final class DriveStore: ObservableObject {
     }
 
     /// Removes everything `install` put on the system. The app itself is left for the user to trash.
-    func uninstall(done: @escaping (Bool) -> Void) {
+    /// `done` is told whether it was removed, and if not, why (nothing when the user cancelled).
+    func uninstall(done: @escaping (_ removed: Bool, _ problem: String?) -> Void) {
         guard setupBusy == nil, !isPreview, let payload = Installer.payload else { return }
         setupBusy = L("Removing…")
         background {
-            Self.run(["eject"])
+            // The driver must not be taken away from under a drive it is
+            // serving: what it has not written yet would be lost. So go by
+            // what is mounted after the eject, and stop if that is not known.
+            let eject = Self.run(["eject"])
+            let list = Self.loadDrives()
+            if list == nil || list!.drives.contains(where: { $0.state == .readWrite }) {
+                var problem = L("A drive could not be ejected, so nothing was removed. Close the files that are open on it, then try again.")
+                let detail = Self.clean(eject.output)
+                if eject.code != 0, !detail.isEmpty { problem += "\n\n" + detail }
+                self.main {
+                    self.setupBusy = nil
+                    self.show(list)
+                    done(false, problem)
+                }
+                return
+            }
             Self.run(["auto", "off"])
             let r = Installer.asRoot(Installer.rootCommand("uninstall", payload: payload),
                                      prompt: L("NTFS Drives needs your password to remove its disk driver."))
@@ -610,7 +626,7 @@ final class DriveStore: ObservableObject {
                 self.setupBusy = nil
                 self.setupError = r.ok || r.cancelled ? nil : r.output
                 self.refresh()
-                done(r.ok)
+                done(r.ok, r.ok || r.cancelled ? nil : r.output)
             }
         }
     }

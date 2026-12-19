@@ -59,6 +59,8 @@
 "%@%% worn" = "已损耗 %@%%";
 "%lld KB clusters" = "簇大小 %lld KB";
 "Could not run %@: %@" = "无法运行 %1$@：%2$@";
+"A drive could not be ejected, so nothing was removed. Close the files that are open on it, then try again." = "有磁盘无法推出，因此未移除任何内容。请关闭该磁盘上已打开的文件，然后重试。";
+"NTFS Drives was not removed" = "未移除 NTFS Drives";
 "macOS did not answer in time. If this keeps happening, restart your Mac." = "macOS 未及时响应。如果一直如此，请重新启动 Mac。";
 "macOS is not answering questions about disks right now. If this goes on, restart your Mac." = "macOS 目前没有响应有关磁盘的查询。如果持续如此，请重新启动 Mac。";
 "Untitled" = "未命名";

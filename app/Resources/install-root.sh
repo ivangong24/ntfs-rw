@@ -62,6 +62,13 @@ install)
     echo "installed"
     ;;
 uninstall)
+    # Never take the driver away from under a drive it is serving: what it has
+    # not written yet would be lost. (The app and uninstall.sh eject first;
+    # this is for when that did not work.)
+    if pgrep -f "^$PREFIX/bin/ntfs-3g " >/dev/null 2>&1; then
+        echo "A drive is still mounted read-write. Eject it first. Nothing was removed." >&2
+        exit 75
+    fi
     rm -rf "$PREFIX" "$ROOT/usr/local/bin/ntfsrw" "$ROOT/etc/sudoers.d/ntfs-rw"
     echo "removed"
     ;;
