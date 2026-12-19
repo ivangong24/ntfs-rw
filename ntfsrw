@@ -21,7 +21,7 @@
 
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
-VERSION=0.8.0
+VERSION=0.8.1
 
 PREFIX="${NTFSRW_PREFIX:-/usr/local/ntfs-rw}"
 NTFS3G="$PREFIX/bin/ntfs-3g"
@@ -47,6 +47,7 @@ APP_BIN="${NTFSRW_APP_BIN:-/Applications/NTFS Drives.app/Contents/MacOS/NTFSDriv
 
 QUIET=0          # 1 when run by the launch agent: no prompts, notify instead of print
 mkdir -p "$STATE/mounts" "$STATE/keep-ro" "$STATE/failed" "$STATE/issue" "$STATE/busy" 2>/dev/null
+rm -rf "$STATE/bde" 2>/dev/null     # 0.8.0 kept BitLocker keys here while a drive was mounted; nothing does now
 
 # ---------- output ----------
 
@@ -91,10 +92,12 @@ run_driver() {   # $@ = ntfs-3g arguments
         # BitLocker: decrypt through dislocker inside the driver (see the
         # macos-bitlocker patch). dislocker opens its own file descriptor, so
         # the raw-device fast path does not apply; use the buffered device.
-        local envk=NTFS3G_BDE_PASSWORD
-        [ "${BDE_KIND:-password}" = recovery ] && envk=NTFS3G_BDE_RECOVERY
-        env NTFS3G_VOLICON="$(volume_icon)" NTFS3G_BDE=1 \
-            "$envk=$BDE_KEY" NTFS3G_BDE_OFFSET="${BDE_OFFSET:-0}" "$NTFS3G" "$@"
+        # The key goes over a pipe (descriptor 3): the driver runs for as long
+        # as the drive is mounted, and its environment and arguments can be
+        # read by any program of the same user.
+        env NTFS3G_VOLICON="$(volume_icon)" NTFS3G_BDE=1 NTFS3G_BDE_KEYFD=3 \
+            NTFS3G_BDE_KIND="${BDE_KIND:-password}" NTFS3G_BDE_OFFSET="${BDE_OFFSET:-0}" \
+            "$NTFS3G" "$@" 3< <(printf '%s\n' "$BDE_KEY")
     else
         env NTFS3G_VOLICON="$(volume_icon)" ${raw:+NTFS3G_RAW_DEVICE=1} "$NTFS3G" "$@"
     fi
@@ -105,10 +108,18 @@ run_driver() {   # $@ = ntfs-3g arguments
 # detect them with ntfsbde (which wraps the open-source dislocker library),
 # unlock with the password or 48-digit recovery key the user supplies, and mount
 # through the driver's decryption path — one ordinary mount, nothing written to
-# the disk in the clear. A validated key is kept, mode 600, only while the drive
-# is mounted, and removed on eject.
+# the disk in the clear.
+#
+# The key is never stored. It lives in the shell variables below for this one
+# run, is not exported, and reaches ntfsbde and the driver over a pipe; so a
+# drive that was ejected, unplugged or switched to read-only is locked again.
 BDE="$PREFIX/bin/ntfsbde"
-bde_keyfile() { say "$STATE/bde/$1"; }
+UNLOCK_ID=""; UNLOCK_KIND=""; UNLOCK_KEY=""      # set by a successful "unlock" or prompt
+# A script (or a test) may pass the key in NTFSRW_BDE_KEY, with NTFSRW_BDE_KIND
+# = password | recovery. Take both out of the environment at once, so that no
+# program started from here inherits them.
+ENV_BDE_KEY="${NTFSRW_BDE_KEY:-}"; ENV_BDE_KIND="${NTFSRW_BDE_KIND:-}"
+unset NTFSRW_BDE_KEY NTFSRW_BDE_KIND
 
 # Device node and byte offset of the BitLocker volume on device id $1. Normally
 # the whole partition (/dev/<id>, offset 0); NTFSRW_BDE_DEV is a test hook that
@@ -123,40 +134,71 @@ bde_target() {   # $1 = id ; prints "<device> <offset>"
 
 # Succeeds when device id $1 holds a BitLocker volume.
 bde_detect() {   # $1 = id
-    local dev off
+    local id="$1" dev off
     [ -x "$BDE" ] || return 1
-    set -- $(bde_target "$1"); dev="$1"; off="$2"
-    "$BDE" probe "$dev" "$off" >/dev/null 2>&1
-}
-
-# Validate a key against the volume; on success stash it and print nothing.
-# Returns 1 for a wrong key and 2 for a drive that is not BitLocker.
-bde_store_key() {   # $1 = id, $2 = password|recovery, $3 = key
-    local id="$1" kind="$2" key="$3" dev off envk rc
     set -- $(bde_target "$id"); dev="$1"; off="$2"
-    envk=NTFS3G_BDE_PASSWORD; [ "$kind" = recovery ] && envk=NTFS3G_BDE_RECOVERY
-    env "$envk=$key" "$BDE" unlock "$dev" "$off" >/dev/null 2>&1; rc=$?
-    [ $rc -eq 0 ] || return $rc
-    mkdir -p "$STATE/bde" 2>/dev/null
-    ( umask 077; printf '%s\n%s\n' "$kind" "$key" >"$(bde_keyfile "$id")" )
-    return 0
+    case "$dev" in
+        "/dev/$id") ;;
+        *) "$BDE" probe "$dev" "$off" >/dev/null 2>&1; return ;;       # a disk image (tests)
+    esac
+    # A look at the first sector settles it; the key is checked against the
+    # whole volume later. The raw device is read: the other one is "busy"
+    # while macOS has the volume mounted, and it does mount the small FAT
+    # volume that a BitLocker To Go drive poses as.
+    if [ -r "/dev/r$id" ]; then
+        "$BDE" sig "/dev/r$id" >/dev/null 2>&1
+        return
+    fi
+    # The device node of a volume belongs to root until the helper hands it
+    # over, and the helper does that only for a volume it can identify. So it
+    # is the helper that looks, and says yes or no.
+    # A "no" is remembered for as long as that device node exists, i.e. until
+    # the drive is unplugged: an ordinary FAT or ExFAT drive is asked about
+    # once, not on every look at the drives.
+    local stamp f="$STATE/probe/$id"
+    stamp=$(stat -f '%B %i' "$dev" 2>/dev/null) || return 1
+    [ "$(cat "$f" 2>/dev/null)" = "$stamp" ] && return 1
+    [ -x "$GRANT" ] || return 1
+    sudo -n "$GRANT" probe "$id" >/dev/null 2>&1
+    case $? in
+        0) return 0 ;;
+        3) mkdir -p "$STATE/probe" 2>/dev/null; say "$stamp" >"$f" 2>/dev/null ;;
+    esac
+    return 1
 }
 
-# Load a stashed key into BDE_KIND / BDE_KEY / BDE_OFFSET for run_driver, and
-# set the device node in BDE_DEV. Returns 1 when no key is stashed.
-bde_load_key() {   # $1 = id
-    local id="$1" f dev off
-    f=$(bde_keyfile "$id"); [ -f "$f" ] || return 1
-    BDE_KIND=$(sed -n 1p "$f"); BDE_KEY=$(sed -n 2p "$f")
-    set -- $(bde_target "$id"); BDE_DEV="$1"; BDE_OFFSET="$2"
-    return 0
+# Does this key unlock the volume on device id $1? Changes nothing.
+# Returns 0 if it does, 2 for a wrong key, 1 for a volume that is not
+# BitLocker, 3 when the device may not be opened.
+bde_check_key() {   # $1 = id, $2 = password|recovery, $3 = key
+    local id="$1" kind="$2" key="$3" dev off
+    set -- $(bde_target "$id"); dev="$1"; off="$2"
+    case "$dev" in /dev/*)
+        # macOS keeps the device to itself while it has the volume mounted
+        # (the FAT volume of BitLocker To Go): release that first
+        [ -z "$(pl_get "$(disk_plist "$id")" MountPoint)" ] || diskutil unmount "/dev/$id" >/dev/null 2>&1
+        grant_access "$id" || return 3 ;;
+    esac
+    NTFS3G_BDE_KEYFD=3 NTFS3G_BDE_KIND="$kind" "$BDE" unlock "$dev" "$off" >/dev/null 2>&1 3< <(printf '%s\n' "$key")
 }
 
-bde_forget_key() { rm -f "$(bde_keyfile "$1")" 2>/dev/null; }
+# Check a key and, if it is the right one, keep it for this run (UNLOCK_*).
+# Says what is wrong otherwise. Returns as bde_check_key does.
+bde_accept_key() {   # $1 = id, $2 = name, $3 = password|recovery, $4 = key
+    local rc
+    bde_check_key "$1" "$3" "$4"; rc=$?
+    case $rc in
+        0) UNLOCK_ID="$1"; UNLOCK_KIND="$3"; UNLOCK_KEY="$4" ;;
+        1) err "$2 is not a BitLocker drive." ;;
+        3) err "No permission to open /dev/$1." ;;
+        *) warn "That key did not unlock $2." ;;
+    esac
+    return $rc
+}
 
-# Ask for a key at the terminal, validate it, and stash it. Up to three tries.
-# A non-interactive caller (the app, the launch agent) never reaches this; it
-# stashes the key itself through the `unlock` command.
+# Ask for a key at the terminal and check it. Up to three tries. A caller
+# without a terminal (the app, a script) never reaches this: it gives the key
+# to the `unlock` command on standard input.
 bde_prompt() {   # $1 = id, $2 = name
     local id="$1" name="$2" i pw kind
     [ -t 0 ] || return 1
@@ -169,26 +211,32 @@ bde_prompt() {   # $1 = id, $2 = name
         else
             kind=password
         fi
-        case "$(bde_store_key "$id" "$kind" "$pw"; echo $?)" in
-            0) return 0 ;;
-            1) err "That volume is not BitLocker-encrypted."; return 1 ;;
-            *) warn "That key did not unlock $name." ;;
-        esac
+        bde_accept_key "$id" "$name" "$kind" "$pw"
+        case $? in 0) return 0 ;; 1|3) return 1 ;; esac
     done
     return 1
 }
 
-# Device identifiers of every external BitLocker volume. Candidates are external
-# partitions macOS could not identify (a recognised file system is never
-# BitLocker); each is confirmed with ntfsbde.
+# Device identifiers of every external BitLocker volume. macOS does not know
+# BitLocker: it takes such a volume for nothing at all, or for the FAT or ExFAT
+# volume that its first sector imitates. So the candidates are the external
+# volumes (partitions, and disks without a partition table) that macOS reports
+# that way; each is confirmed by bde_detect.
+# NTFSRW_BDE_IDS: development aid, lets the tests use disk images.
 bde_ids() {
     local id p
     [ -x "$BDE" ] || return 0
-    for id in $(diskutil list external physical 2>/dev/null |
-                awk '$NF ~ /^disk[0-9]+s[0-9]+$/ { print $NF }') ${NTFSRW_BDE_IDS:-}; do
-        p=$(disk_plist "$id") 2>/dev/null || { bde_detect "$id" && say "$id"; continue; }
+    for id in $(diskutil list external physical 2>/dev/null | awk '
+                $NF ~ /^disk[0-9]+$/ { whole[$NF] = 1 }
+                $NF ~ /^disk[0-9]+s[0-9]+$/ { print $NF; sub(/s[0-9]+$/, "", $NF); parts[$NF] = 1 }
+                END { for (d in whole) if (!(d in parts)) print d }'); do
+        p=$(disk_plist "$id") || continue
         [ "$(pl_get "$p" Internal)" = false ] || continue
-        case "$(pl_get "$p" FilesystemType)" in ntfs|exfat|msdos|hfs|apfs) continue ;; esac
+        case "$(pl_get "$p" FilesystemType)" in ""|msdos|exfat) ;; *) continue ;; esac
+        case "$(pl_get "$p" Content)" in EFI|"Microsoft Reserved"|Apple_*|*_partition_scheme|*_partition_map) continue ;; esac
+        bde_detect "$id" && say "$id"
+    done
+    for id in ${NTFSRW_BDE_IDS:-}; do
         bde_detect "$id" && say "$id"
     done
 }
@@ -460,7 +508,7 @@ mount_one_locked() {   # id, diskutil plist, name, uuid
     local id="$1" p="$2" name="$3" uuid="$4" cur mp errf out rc i key dev
     key="${uuid:-$id}"
     dev="/dev/$id"
-    BDE_KIND=""; BDE_KEY=""; BDE_OFFSET=""   # cleared; set below for BitLocker
+    BDE_KIND=""; BDE_KEY=""; BDE_OFFSET=""   # for run_driver; set below for BitLocker
     cur=$(pl_get "$(disk_plist "$id")" MountPoint)
 
     if [ -n "$cur" ]; then
@@ -469,12 +517,17 @@ mount_one_locked() {   # id, diskutil plist, name, uuid
             say "  $out" >&2; return 1; }
     fi
 
-    # BitLocker: unlock before mounting. A validated key must already be stashed
-    # (the app's or the CLI's unlock step does that); without one the drive is
-    # locked and we say so rather than fail obscurely.
-    if bde_detect "$id"; then
-        if bde_load_key "$id" || { [ "$QUIET" != 1 ] && [ -z "${NTFSRW_FROM_APP:-}" ] && bde_prompt "$id" "$name" && bde_load_key "$id"; }; then
-            dev="$BDE_DEV"
+    # BitLocker: the key must have been checked in this run already ("unlock"
+    # does that), or is asked for now at a terminal. Without one the drive is
+    # locked and we say so rather than fail obscurely. (A volume macOS knows as
+    # NTFS is not BitLocker: no need to look.)
+    if [ "$(pl_get "$p" FilesystemType)" != ntfs ] && bde_detect "$id"; then
+        if [ "$UNLOCK_ID" != "$id" ] && [ "$QUIET" != 1 ] && [ -z "${NTFSRW_FROM_APP:-}" ]; then
+            bde_prompt "$id" "$name"
+        fi
+        if [ "$UNLOCK_ID" = "$id" ]; then
+            set -- $(bde_target "$id"); dev="$1"; BDE_OFFSET="$2"
+            BDE_KIND="$UNLOCK_KIND"; BDE_KEY="$UNLOCK_KEY"
         else
             err "$name is locked by BitLocker. Unlock it with: ntfsrw unlock $name"
             touch "$STATE/issue/$key" 2>/dev/null; say locked >"$STATE/issue/$key"
@@ -636,9 +689,15 @@ cmd_ro() {
     ids=$(targets "${1:-}") || return 1
     for id in $ids; do
         p=$(disk_plist "$id"); uuid=$(pl_get "$p" VolumeUUID); name=$(pl_get "$p" VolumeName)
+        if [ "$(pl_get "$p" FilesystemType)" != ntfs ] && bde_detect "$id"; then
+            # BitLocker: macOS has no driver for it, so without our mount it is simply locked
+            unmount_rw "$id" || { rc=1; continue; }
+            sudo -n "$GRANT" revoke "$id" 2>/dev/null
+            ok "${name:-$id} is locked again."
+            continue
+        fi
         [ -n "$uuid" ] && touch "$STATE/keep-ro/$uuid"
         unmount_rw "$id" || { rc=1; continue; }
-        bde_forget_key "$id"
         sudo -n "$GRANT" revoke "$id" 2>/dev/null
         [ -n "$(pl_get "$(disk_plist "$id")" MountPoint)" ] ||
             diskutil mount readOnly "/dev/$id" >/dev/null 2>&1
@@ -666,7 +725,6 @@ cmd_eject() {
         p=$(disk_plist "$id"); name=$(pl_get "$p" VolumeName); parent=$(pl_get "$p" ParentWholeDisk)
         [ -n "$parent" ] || parent="$id"
         unmount_rw "$id" || { rc=1; continue; }
-        bde_forget_key "$id"          # a BitLocker key is kept only while mounted
         case "$done_parents" in *" $parent "*) continue ;; esac
         if diskutil eject "/dev/$parent" >/dev/null 2>&1; then
             ok "${name:-$id} ejected — safe to unplug."
@@ -895,6 +953,11 @@ OFF_PREV=""; OFF_ID=""
 offline_begin() {   # $1 = id
     local id="$1" cur out
     if is_busy "$id"; then err "Another operation is already running on this drive."; return 1; fi
+    # These tools read the volume themselves, and a BitLocker volume is
+    # ciphertext to them; taking it offline would also lock it again.
+    if [ "$(pl_get "$(disk_plist "$id")" FilesystemType)" != ntfs ] && bde_detect "$id"; then
+        err "First Aid and Rename are not available for a BitLocker drive."; return 1
+    fi
     : >"$STATE/busy/$id"; OFF_ID="$id"
     trap 'rm -f "$STATE/busy/$OFF_ID"' EXIT
     if rw_mountpoint "$id" >/dev/null; then
@@ -1289,9 +1352,10 @@ cmd_speedtest() {   # X
 }
 
 
-# Unlock a BitLocker drive and mount it. The key comes from the environment
-# (NTFSRW_BDE_KEY, NTFSRW_BDE_KIND=password|recovery) when the app or a script
-# calls this, otherwise it is asked for at the terminal.
+# Unlock a BitLocker drive and mount it. At a terminal the key is asked for.
+# Otherwise (the app, a script) it is the first line of standard input, a
+# password unless --recovery is given; a script may also set NTFSRW_BDE_KEY and
+# NTFSRW_BDE_KIND. The key is used for this mount and not kept anywhere.
 cmd_unlock() {   # $1 = name/id, $2 = --recovery (optional)
     local id name kind=password key
     id=$(resolve "${1:-}") || return 1
@@ -1301,13 +1365,10 @@ cmd_unlock() {   # $1 = name/id, $2 = --recovery (optional)
         return 1
     fi
     [ "${2:-}" = --recovery ] && kind=recovery
-    key="${NTFSRW_BDE_KEY:-}"; [ -n "${NTFSRW_BDE_KIND:-}" ] && kind="$NTFSRW_BDE_KIND"
+    key="$ENV_BDE_KEY"; [ -n "$ENV_BDE_KIND" ] && kind="$ENV_BDE_KIND"
+    if [ -z "$key" ] && [ ! -t 0 ]; then IFS= read -r key || true; fi
     if [ -n "$key" ]; then
-        case "$(bde_store_key "$id" "$kind" "$key"; echo $?)" in
-            0) : ;;
-            1) err "$name is not a BitLocker drive."; return 1 ;;
-            *) err "That key did not unlock $name."; return 1 ;;
-        esac
+        bde_accept_key "$id" "$name" "$kind" "$key" || return 1
     else
         bde_prompt "$id" "$name" || { err "Could not unlock $name."; return 1; }
     fi

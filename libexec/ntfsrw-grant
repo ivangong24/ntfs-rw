@@ -3,12 +3,22 @@
 #
 # Hands the invoking user ownership of ONE device node so ntfs-3g can run
 # unprivileged, or takes it back. It refuses anything that is not an external
-# NTFS (or ExFAT) volume, so it cannot be used to open the internal disk.
+# NTFS, ExFAT or BitLocker volume, so it cannot be used to open the internal
+# disk.
 #
 #   sudo ntfsrw-grant grant  diskNsM
 #   sudo ntfsrw-grant revoke diskNsM
+#   sudo ntfsrw-grant probe  diskNsM     exit 0 if it is an external BitLocker volume, 3 if not
+#
+# macOS does not recognise BitLocker (it takes such a volume for nothing at
+# all, or for the FAT or ExFAT volume its first sector imitates), and the
+# device node of a volume belongs to root until it is granted, so the user
+# cannot look for themselves: "probe" reads the volume's first sector here and
+# says only yes or no.
 #
 # macOS resets the ownership by itself whenever the drive is re-attached.
+#
+# tests/grant.sh checks the rules below; it loads this file without running it.
 
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -16,34 +26,78 @@ export PATH
 
 die() { echo "ntfsrw-grant: $1" >&2; exit "${2:-1}"; }
 
-[ "$(id -u)" -eq 0 ] || die "must be run through sudo" 77
-[ $# -eq 2 ] || die "usage: ntfsrw-grant grant|revoke diskNsM" 64
+# Does the volume on device node (or image file) $1 start like a BitLocker
+# volume? There are two layouts, told apart by the name at byte 3 of the first
+# sector, where NTFS writes "NTFS":
+#   "-FVE-FS-"   a fixed drive (Windows Vista and later);
+#   "MSWIN4.1"   BitLocker To Go (a removable drive), which poses as a small
+#                FAT volume and carries BitLocker's identifier at byte 424.
+# 4 KB is read: a raw device takes whole sectors only, and some have 4 KB ones.
+is_bitlocker() {
+    local hex
+    hex=$(dd if="$1" bs=4096 count=1 2>/dev/null | xxd -p | tr -d '\n')
+    [ ${#hex} -ge 1024 ] || return 1
+    case "${hex:6:16}" in
+        2d4656452d46532d) return 0 ;;
+        4d5357494e342e31) [ "${hex:848:32}" = 3bd66749292ed84a8399f6a339e3d001 ] ;;
+        *) return 1 ;;
+    esac
+}
 
-action="$1"; id="$2"
-case "$action" in grant|revoke) ;; *) die "unknown action" 64 ;; esac
-[[ "$id" =~ ^disk[0-9]+(s[0-9]+)?$ ]] || die "bad device identifier" 64
+# May the user be given the volume described by $1 (its `diskutil info -plist`)
+# that can be read at $2? (The raw device node: the other one is "busy" while
+# macOS has the volume mounted, as it has the FAT volume of BitLocker To Go.) Prints nothing and returns 0 if so; otherwise prints why not.
+# $3 = bitlocker: accept nothing but a BitLocker volume.
+volume_refusal() {
+    local plist="$1" node="$2" only="${3:-}" fs
+    get() { printf '%s' "$plist" | plutil -extract "$1" raw -o - - 2>/dev/null; }
+    [ "$(get Internal)" = false ]        || { echo "is an internal disk"; return 1; }
+    [ "$(get OSInternalMedia)" = false ] || { echo "is an internal disk"; return 1; }
+    [ "$(get SystemImage)" != true ]     || { echo "is a system image"; return 1; }
+    fs=$(get FilesystemType)
+    if [ "$only" != bitlocker ]; then
+        # NTFS, or ExFAT about to be erased as NTFS ("ntfsrw format"). ExFAT has no
+        # permissions of its own, so this opens nothing the user could not read anyway.
+        case "$fs" in ntfs|exfat) return 0 ;; esac
+    fi
+    # BitLocker: macOS reports no file system, or the FAT or ExFAT one the
+    # first sector imitates. What is handed over is ciphertext, of no use
+    # without the key.
+    case "$fs" in ""|msdos|exfat) is_bitlocker "$node" && return 0 ;; esac
+    if [ "$only" = bitlocker ]; then echo "is not a BitLocker volume"
+    else echo "is not an NTFS, ExFAT or BitLocker volume"; fi
+    return 1
+}
 
-uid="${SUDO_UID:-}"
-[[ "$uid" =~ ^[0-9]+$ ]] && [ "$uid" -ne 0 ] || die "cannot tell which user asked" 64
+main() {
+    local action id uid plist why owner node
+    [ "$(id -u)" -eq 0 ] || die "must be run through sudo" 77
+    [ $# -eq 2 ] || die "usage: ntfsrw-grant grant|revoke|probe diskNsM" 64
 
-plist=$(diskutil info -plist "$id" 2>/dev/null) || die "no such device: $id" 66
-get() { printf '%s' "$plist" | plutil -extract "$1" raw -o - - 2>/dev/null; }
+    action="$1"; id="$2"
+    case "$action" in grant|revoke|probe) ;; *) die "unknown action" 64 ;; esac
+    [[ "$id" =~ ^disk[0-9]+(s[0-9]+)?$ ]] || die "bad device identifier" 64
 
-[ "$(get Internal)" = false ]        || die "$id is an internal disk — refused" 77
-[ "$(get OSInternalMedia)" = false ] || die "$id is an internal disk — refused" 77
-[ "$(get SystemImage)" != true ]     || die "$id is a system image — refused" 77
-# NTFS, or ExFAT about to be erased as NTFS ("ntfsrw format"). ExFAT has no
-# permissions of its own, so this opens nothing the user could not read anyway.
-case "$(get FilesystemType)" in
-    ntfs|exfat) ;;
-    *) die "$id is not an NTFS or ExFAT volume — refused" 77 ;;
-esac
+    uid="${SUDO_UID:-}"
+    [[ "$uid" =~ ^[0-9]+$ ]] && [ "$uid" -ne 0 ] || die "cannot tell which user asked" 64
 
-owner="$uid"; [ "$action" = revoke ] && owner=0
+    for node in "/dev/$id" "/dev/r$id"; do
+        [ -L "$node" ] && die "$node is a symlink — refused" 77
+        { [ -b "$node" ] || [ -c "$node" ]; } || die "$node is not a device node" 66
+    done
+    plist=$(diskutil info -plist "$id" 2>/dev/null) || die "no such device: $id" 66
 
-for node in "/dev/$id" "/dev/r$id"; do
-    [ -L "$node" ] && die "$node is a symlink — refused" 77
-    { [ -b "$node" ] || [ -c "$node" ]; } || die "$node is not a device node" 66
-    chown "$owner":operator "$node" || die "chown $node failed"
-    chmod 640 "$node" || die "chmod $node failed"
-done
+    if [ "$action" = probe ]; then
+        volume_refusal "$plist" "/dev/r$id" bitlocker >/dev/null && exit 0
+        exit 3
+    fi
+    why=$(volume_refusal "$plist" "/dev/r$id") || die "$id $why — refused" 77
+
+    owner="$uid"; [ "$action" = revoke ] && owner=0
+    for node in "/dev/$id" "/dev/r$id"; do
+        chown "$owner":operator "$node" || die "chown $node failed"
+        chmod 640 "$node" || die "chmod $node failed"
+    done
+}
+
+[ "${BASH_SOURCE[0]}" = "$0" ] && main "$@"

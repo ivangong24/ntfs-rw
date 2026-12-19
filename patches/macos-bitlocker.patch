@@ -8,23 +8,31 @@
  
  	pthread_mutex_t lock;
  	pthread_cond_t ra_work, ra_done, wb_work, wb_done;
-@@ -178,6 +179,128 @@
+@@ -177,6 +178,177 @@
+ 
  #define DEV_PRIV(dev)	((struct unix_io_private *)dev->d_private)
  #define DEV_IS_RAW(dev)	(DEV_PRIV(dev)->raw)
- 
++
 +/*
 + * BitLocker support (macOS).
 + *
 + * When the environment variable NTFS3G_BDE is set the device holds a
 + * BitLocker-encrypted NTFS volume. The open-source dislocker library unlocks
-+ * it with the password the user gave (a user password in NTFS3G_BDE_PASSWORD,
-+ * or a 48-digit recovery key in NTFS3G_BDE_RECOVERY) and presents a decrypted
-+ * view of the volume; every read and write below goes through it, so the rest
-+ * of ntfs-3g sees an ordinary NTFS volume and nothing on disk is left in the
-+ * clear. NTFS3G_BDE_OFFSET gives the volume's byte offset within the device
-+ * (0 for a real BitLocker partition). dislocker opens the device itself; our
-+ * own fd is kept only for the advisory lock and for fsync. dislock()/enlock()
-+ * are serialised with a mutex, since ntfs-3g may call in from several threads.
++ * it with the key the user gave and presents a decrypted view of the volume;
++ * every read and write below goes through it, so the rest of ntfs-3g sees an
++ * ordinary NTFS volume and nothing on disk is left in the clear.
++ * NTFS3G_BDE_OFFSET gives the volume's byte offset within the device (0 for a
++ * real BitLocker partition). dislocker opens the device itself; our own fd is
++ * kept only for the advisory lock and for fsync. dislock()/enlock() are
++ * serialised with a mutex, since ntfs-3g may call in from several threads.
++ *
++ * The key comes in on a pipe: one line, read once from the file descriptor
++ * named in NTFS3G_BDE_KEYFD; a user password, or a 48-digit recovery key when
++ * NTFS3G_BDE_KIND is "recovery". It is deliberately not taken from the
++ * environment or the command line, which other programs of the same user can
++ * read for as long as the driver runs, and it is wiped once the volume is
++ * unlocked. Without a descriptor the volume's clear key is tried (BitLocker
++ * with protection suspended).
 + */
 +#include <dislocker/dislocker.h>
 +#include <dislocker/config.h>
@@ -39,18 +47,59 @@
 +#define DEV_IS_BDE(dev)	(DEV_PRIV(dev)->bde != NULL)
 +#define DEV_BDE(dev)	((struct bde_io *)DEV_PRIV(dev)->bde)
 +
++static char bde_key[512];
++static int bde_key_len = -1;	/* -1: not read yet */
++
++static void bde_read_key(void)
++{
++	const char *s = getenv("NTFS3G_BDE_KEYFD");
++	int fd;
++
++	if (bde_key_len >= 0)
++		return;
++	bde_key_len = 0;
++	fd = (s && *s) ? atoi(s) : -1;
++	if (fd < 3)		/* never one of the standard three */
++		return;
++	while (bde_key_len < (int)sizeof(bde_key) - 1) {
++		ssize_t n = read(fd, bde_key + bde_key_len,
++				sizeof(bde_key) - 1 - bde_key_len);
++
++		if ((n < 0) && (errno == EINTR))
++			continue;
++		if (n <= 0)
++			break;
++		bde_key_len += (int)n;
++	}
++	close(fd);
++	while (bde_key_len && ((bde_key[bde_key_len - 1] == '\n')
++	    || (bde_key[bde_key_len - 1] == '\r')))
++		bde_key_len--;
++	bde_key[bde_key_len] = 0;
++}
++
++static void bde_wipe_key(void)
++{
++	volatile char *p = bde_key;
++	size_t i;
++
++	for (i = 0; i < sizeof(bde_key); i++)
++		p[i] = 0;
++	bde_key_len = 0;
++}
++
 +/* Unlock the BitLocker volume on `path`. On success returns the context and
 + * stores the decrypted volume size in *size; on failure returns NULL. */
 +static struct bde_io *bde_start(const char *path, int flags, s64 *size)
 +{
 +	struct bde_io *b;
-+	const char *pw = getenv("NTFS3G_BDE_PASSWORD");
-+	const char *rp = getenv("NTFS3G_BDE_RECOVERY");
++	const char *kind = getenv("NTFS3G_BDE_KIND");
 +	const char *soff = getenv("NTFS3G_BDE_OFFSET");
 +	off_t offset = soff ? (off_t)strtoll(soff, NULL, 10) : 0;
 +	int one = 1, ro = ((flags & O_RDWR) != O_RDWR);
 +	DIS_LOGS quiet = L_QUIET;
 +
++	bde_read_key();
 +	b = ntfs_calloc(sizeof(*b));
 +	if (!b)
 +		return NULL;
@@ -64,12 +113,12 @@
 +	dis_setopt(b->ctx, DIS_OPT_VOLUME_PATH, path);
 +	dis_setopt(b->ctx, DIS_OPT_VOLUME_OFFSET, &offset);
 +	dis_setopt(b->ctx, DIS_OPT_READ_ONLY, &ro);
-+	if (rp && *rp) {
++	if (bde_key_len && kind && !strcmp(kind, "recovery")) {
 +		dis_setopt(b->ctx, DIS_OPT_USE_RECOVERY_PASSWORD, &one);
-+		dis_setopt(b->ctx, DIS_OPT_SET_RECOVERY_PASSWORD, rp);
-+	} else if (pw) {
++		dis_setopt(b->ctx, DIS_OPT_SET_RECOVERY_PASSWORD, bde_key);
++	} else if (bde_key_len) {
 +		dis_setopt(b->ctx, DIS_OPT_USE_USER_PASSWORD, &one);
-+		dis_setopt(b->ctx, DIS_OPT_SET_USER_PASSWORD, pw);
++		dis_setopt(b->ctx, DIS_OPT_SET_USER_PASSWORD, bde_key);
 +	} else {
 +		dis_setopt(b->ctx, DIS_OPT_USE_CLEAR_KEY, &one);
 +	}
@@ -79,6 +128,7 @@
 +		errno = EACCES;		/* wrong password, or not readable */
 +		return NULL;
 +	}
++	bde_wipe_key();		/* dislocker took its own copy, and clears it */
 +	pthread_mutex_init(&b->lock, NULL);
 +	*size = (s64)dis_inouts_volume_size(b->ctx);
 +	return b;
@@ -133,11 +183,10 @@
 +	}
 +	return r;
 +}
-+
+ 
  /* Transfer a sector-aligned range, coping with short transfers. */
  static s64 raw_aligned_io(int fd, void *buf, s64 count, s64 offset, int wr)
- {
-@@ -1046,7 +1169,18 @@
+@@ -1046,7 +1218,18 @@
  		goto err_out;
  	}
  #if defined(__APPLE__) || defined(__DARWIN__)
@@ -157,7 +206,7 @@
  		u32 bs = 0;
  		u64 blocks = 0;
  
-@@ -1136,7 +1270,13 @@
+@@ -1136,7 +1319,13 @@
  		return -1;
  	}
  #if defined(__APPLE__) || defined(__DARWIN__)
@@ -172,7 +221,7 @@
  		int werr = raw_flush(DEV_PRIV(dev));
  
  		raw_shutdown(DEV_PRIV(dev));
-@@ -1186,7 +1326,7 @@
+@@ -1186,7 +1375,7 @@
  		int whence)
  {
  #if defined(__APPLE__) || defined(__DARWIN__)
@@ -181,7 +230,7 @@
  		struct unix_io_private *p = DEV_PRIV(dev);
  		s64 pos;
  
-@@ -1221,6 +1361,13 @@
+@@ -1221,6 +1410,13 @@
  		s64 count)
  {
  #if defined(__APPLE__) || defined(__DARWIN__)
@@ -195,7 +244,7 @@
  	if (DEV_IS_RAW(dev)) {
  		s64 n = raw_pread(dev, buf, count, DEV_PRIV(dev)->pos);
  
-@@ -1251,6 +1398,13 @@
+@@ -1251,6 +1447,13 @@
  	}
  	NDevSetDirty(dev);
  #if defined(__APPLE__) || defined(__DARWIN__)
@@ -209,7 +258,7 @@
  	if (DEV_IS_RAW(dev)) {
  		s64 n = raw_pwrite(dev, buf, count, DEV_PRIV(dev)->pos);
  
-@@ -1277,6 +1431,8 @@
+@@ -1277,6 +1480,8 @@
  		s64 count, s64 offset)
  {
  #if defined(__APPLE__) || defined(__DARWIN__)
@@ -218,7 +267,7 @@
  	if (DEV_IS_RAW(dev))
  		return raw_pread(dev, buf, count, offset);
  #endif
-@@ -1303,6 +1459,8 @@
+@@ -1303,6 +1508,8 @@
  	}
  	NDevSetDirty(dev);
  #if defined(__APPLE__) || defined(__DARWIN__)
@@ -227,7 +276,7 @@
  	if (DEV_IS_RAW(dev))
  		return raw_pwrite(dev, buf, count, offset);
  #endif
-@@ -1323,6 +1481,15 @@
+@@ -1323,6 +1530,15 @@
  	
  	if (!NDevReadOnly(dev)) {
  #if defined(__APPLE__) || defined(__DARWIN__)

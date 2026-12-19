@@ -36,9 +36,10 @@ struct PanelView: View {
     @ViewBuilder private var content: some View {
         VStack(spacing: 8) {
             if let banner = store.banner {
-                Label(banner, systemImage: "checkmark.circle.fill")
+                Label(banner, systemImage: store.bannerIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.system(size: 12))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(store.bannerIsWarning ? .orange : .green)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 4)
             }
@@ -201,8 +202,8 @@ struct DriveCard: View {
 }
 
 // Asks for a BitLocker password or 48-digit recovery key. The key never leaves
-// this sheet except through DriveStore.unlock, which passes it to the tool in
-// the environment.
+// this sheet except through DriveStore.unlock, which writes it to the tool's
+// standard input.
 struct UnlockSheet: View {
     @ObservedObject var store: DriveStore
     let name: String

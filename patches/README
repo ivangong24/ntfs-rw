@@ -38,9 +38,12 @@ macos-raw-device.patch
 macos-bitlocker.patch
     Lets the driver read and write a BitLocker-encrypted NTFS volume. With the
     environment variable NTFS3G_BDE set, libntfs-3g's device layer (unix_io.c)
-    unlocks the volume with the open-source dislocker library, using the key in
-    NTFS3G_BDE_PASSWORD (a user password) or NTFS3G_BDE_RECOVERY (a 48-digit
-    recovery key), at the byte offset in NTFS3G_BDE_OFFSET (default 0). Every
+    unlocks the volume with the open-source dislocker library, at the byte
+    offset in NTFS3G_BDE_OFFSET (default 0). The key is one line read from the
+    file descriptor named in NTFS3G_BDE_KEYFD (a pipe from ntfsrw): a user
+    password, or a 48-digit recovery key when NTFS3G_BDE_KIND is "recovery".
+    It is not taken from the environment or the command line, which stay
+    readable for as long as the driver runs, and is wiped after unlocking. Every
     read and write then goes through dislock()/enlock(), serialised by a mutex,
     so the rest of ntfs-3g sees an ordinary NTFS volume and nothing is written
     to the disk in the clear. It is one mount, like any other drive — no second

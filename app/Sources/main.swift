@@ -326,6 +326,10 @@ enum Snapshot {
             }), to: out("panel-busy-error"), dark: dark)
             render(PanelView(store: sampleStore { $0.drives = []; $0.banner = "“mydata” ejected — safe to unplug." }),
                    to: out("panel-empty"), dark: dark)
+            render(PanelView(store: sampleStore {
+                $0.banner = L("macOS is not answering questions about disks right now. If this goes on, restart your Mac.")
+                $0.bannerIsWarning = true
+            }), to: out("panel-stalled"), dark: dark)
             render(PanelView(store: sampleStore { $0.installed = false; $0.setup = .missing; $0.drives = [] }), to: out("panel-setup"), dark: dark)
             render(GeneralSettings(store: sampleStore { _ in }), to: out("settings-general"), dark: dark)
             render(DrivesSettings(store: sampleStore { _ in }), to: out("settings-drives"), dark: dark)
@@ -366,6 +370,16 @@ app.setActivationPolicy(.accessory)
 // access to NTFS Drives, which is what the privacy system requires.
 if CommandLine.arguments.contains("--automount") {
     exit(DriveStore.run(["automount"]).code)
+}
+
+// Development aid: `--self-check-run <seconds> <ntfsrw arguments>…` runs the tool the way the
+// app does, with that time limit, and prints what the app would get (standard input: one line).
+if let i = CommandLine.arguments.firstIndex(of: "--self-check-run"), CommandLine.arguments.count > i + 2 {
+    let started = Date()
+    let r = DriveStore.run(Array(CommandLine.arguments[(i + 2)...]), input: readLine().map { $0 + "\n" },
+                           timeout: TimeInterval(CommandLine.arguments[i + 1]) ?? 5)
+    print("code=\(r.code) seconds=\(String(format: "%.1f", Date().timeIntervalSince(started))) output=\(r.output)")
+    exit(0)
 }
 
 // `ntfsrw speedtest` uses this.

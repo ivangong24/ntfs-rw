@@ -183,6 +183,7 @@ final class DriveStore: ObservableObject {
     @Published var busy: [String: String] = [:]
     @Published var errors: [String: DriveError] = [:]
     @Published var banner: String?
+    @Published var bannerIsWarning = false
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     @Published var health: [HealthItem] = []
     @Published var selfTestRunning = false
@@ -208,6 +209,11 @@ final class DriveStore: ObservableObject {
     /// Preview stores never run the command line tool (used for snapshots).
     let isPreview: Bool
     private var bannerToken = 0
+    // One refresh at a time, and one more when asked meanwhile. Main thread only.
+    private var refreshing = false
+    private var refreshAgain = false
+    /// The `ticket` of the drive list that is showing. Main thread only.
+    private var shownTicket = 0
 
     init(preview: Bool = false) {
         isPreview = preview
@@ -220,24 +226,74 @@ final class DriveStore: ObservableObject {
 
     // MARK: command line
 
+    /// The `code` of a run that was stopped because the tool did not finish in time.
+    static let timedOut: Int32 = -2
+    /// How long a question (status, details, …) may take; it normally takes well under a second.
+    /// When macOS's disk service hangs, every `diskutil` the tool runs hangs with it.
+    static let queryTimeout: TimeInterval =
+        ProcessInfo.processInfo.environment["NTFSRW_QUERY_TIMEOUT"].flatMap(TimeInterval.init) ?? 20
+    /// How long an action (mount, eject, First Aid, erase, …) may take.
+    static let actionTimeout: TimeInterval = 600
+
+    private final class Collected: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        func append(_ more: Data) { lock.lock(); data.append(more); lock.unlock() }
+        var text: String { lock.lock(); defer { lock.unlock() }; return String(decoding: data, as: UTF8.self) }
+    }
+
+    /// Runs the command line tool and waits for it, but not for ever: after `timeout` seconds it
+    /// is stopped and the result is `timedOut`. `input` is given to it on standard input.
     @discardableResult
-    static func run(_ args: [String], extraEnv: [String: String] = [:]) -> (code: Int32, output: String) {
+    static func run(_ args: [String], input: String? = nil,
+                    timeout: TimeInterval = actionTimeout) -> (code: Int32, output: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: cliPath)
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
         env["NTFSRW_FROM_APP"] = "1"
         env["NTFSRW_LANG"] = Language.current
-        for (k, v) in extraEnv { env[k] = v }
         p.environment = env
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
-        p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { return (127, L("Could not run \(cliPath): \(error.localizedDescription)")) }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        let stdin = input == nil ? nil : Pipe()
+        p.standardInput = stdin ?? FileHandle.nullDevice
+
+        // The output is collected as it comes. Reading to the end of the pipe instead would
+        // wait for every program the tool has started, and one that hangs never closes it.
+        let collected = Collected()
+        let ended = DispatchSemaphore(value: 0), drained = DispatchSemaphore(value: 0)
+        let reader = pipe.fileHandleForReading
+        reader.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; drained.signal() } else { collected.append(chunk) }
+        }
+        p.terminationHandler = { _ in ended.signal() }
+        do { try p.run() } catch {
+            reader.readabilityHandler = nil
+            return (127, L("Could not run \(cliPath): \(error.localizedDescription)"))
+        }
+        if let stdin {
+            try? stdin.fileHandleForWriting.write(contentsOf: Data((input ?? "").utf8))
+            try? stdin.fileHandleForWriting.close()
+        }
+
+        var late = false
+        if ended.wait(timeout: .now() + timeout) == .timedOut {
+            late = true
+            p.terminate()
+            if ended.wait(timeout: .now() + 2) == .timedOut {
+                kill(p.processIdentifier, SIGKILL)
+                _ = ended.wait(timeout: .now() + 2)
+            }
+        }
+        // What the tool wrote is in the pipe by now. A program it left behind may still hold
+        // the pipe open, so the end of it is waited for only briefly.
+        _ = drained.wait(timeout: .now() + (late ? 0.2 : 2))
+        reader.readabilityHandler = nil
+        if late { return (timedOut, L("macOS did not answer in time. If this keeps happening, restart your Mac.")) }
+        return (p.terminationStatus, collected.text)
     }
 
     /// Turns the tool's terminal output into plain sentences.
@@ -261,9 +317,22 @@ final class DriveStore: ObservableObject {
 
     // MARK: loading
 
-    private static func loadDrives() -> [Drive] {
+    /// The drives as `ntfsrw status` lists them, numbered in the order the questions were
+    /// asked, so that a late answer to an earlier question never replaces a newer one.
+    struct DriveList {
+        let ticket: Int
+        let drives: [Drive]
+    }
+    private static let ticketLock = NSLock()
+    private static var lastTicket = 0
+
+    /// nil when the tool did not answer in time.
+    private static func loadDrives() -> DriveList? {
+        ticketLock.lock(); lastTicket += 1; let ticket = lastTicket; ticketLock.unlock()
+        let status = run(["status", "--tsv"], timeout: queryTimeout)
+        guard status.code != timedOut else { return nil }
         var result: [Drive] = []
-        for line in run(["status", "--tsv"]).output.split(separator: "\n") {
+        for line in status.output.split(separator: "\n") {
             let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
             guard f.count >= 7 else { continue }
             var d = Drive(id: f[0], name: f[1], bytes: Int64(f[2]) ?? 0,
@@ -277,31 +346,58 @@ final class DriveStore: ObservableObject {
             }
             result.append(d)
         }
-        return result
+        return DriveList(ticket: ticket, drives: result)
     }
 
+    /// Shows a drive list, unless a newer one is showing already; nil (no answer in time)
+    /// keeps what is showing and says so. Main thread. Returns the drives that are showing now.
+    @discardableResult
+    private func show(_ list: DriveList?) -> [Drive] {
+        guard let list else {
+            show(banner: L("macOS is not answering questions about disks right now. If this goes on, restart your Mac."),
+                 warning: true)
+            return drives
+        }
+        if list.ticket > shownTicket {
+            shownTicket = list.ticket
+            drives = list.drives
+        }
+        return drives
+    }
+
+    /// Reads the state of everything again. Calls that come while one is under way are
+    /// answered by a single further run, so a slow or stuck tool never piles up processes.
     func refresh() {
         guard !isPreview else { return }
+        guard Thread.isMainThread else { main { self.refresh() }; return }
+        if refreshing { refreshAgain = true; return }
+        refreshing = true
         background {
             let fm = FileManager.default
             let hasCLI = fm.isExecutableFile(atPath: Self.cliPath)
             let ready = hasCLI && (fm.isExecutableFile(atPath: Self.driverPath)
                                    || ProcessInfo.processInfo.environment["NTFSRW_CLI"] != nil)
-            let drives = hasCLI ? Self.loadDrives() : []
-            let auto = hasCLI && Self.run(["auto", "status"]).output.contains("on")      // this line of the tool is never translated
+            let list = hasCLI ? Self.loadDrives() : nil
+            let auto = hasCLI && Self.run(["auto", "status"], timeout: Self.queryTimeout).output.contains("on")      // this line of the tool is never translated
             let setup = ProcessInfo.processInfo.environment["NTFSRW_CLI"] != nil ? SetupState.development : Installer.state
             let fuse = Installer.hasMacFUSE
             self.main {
                 self.installed = ready
                 self.setup = setup
                 self.hasMacFUSE = fuse
-                self.drives = drives
+                if !hasCLI { self.drives = [] }
+                let drives = hasCLI ? self.show(list) : []
                 self.auto = auto
                 self.loaded = true
                 self.openAtLogin = SMAppService.mainApp.status == .enabled
                 for id in self.errors.keys where !drives.contains(where: { $0.id == id }) { self.errors[id] = nil }
                 for id in self.findings.keys where !drives.contains(where: { $0.id == id }) {
                     self.findings[id] = nil; self.toolResults[id] = nil; self.speed[id] = nil; self.details[id] = nil
+                }
+                self.refreshing = false
+                if self.refreshAgain {
+                    self.refreshAgain = false
+                    self.refresh()
                 }
             }
         }
@@ -320,7 +416,7 @@ final class DriveStore: ObservableObject {
         guard !isPreview else { return }
         background {
             var d = DriveDetails()
-            for f in Self.table(Self.run(["info", "--tsv", drive.id]).output, columns: 2) { d.values[f[0]] = f[1] }
+            for f in Self.table(Self.run(["info", "--tsv", drive.id], timeout: Self.queryTimeout).output, columns: 2) { d.values[f[0]] = f[1] }
             d.link = DeviceInfo.link(bsd: drive.id)
             self.main { self.details[drive.id] = d }
         }
@@ -329,7 +425,7 @@ final class DriveStore: ObservableObject {
     func loadErasable() {
         guard !isPreview else { return }
         background {
-            let list = Self.table(Self.run(["erasable"]).output, columns: 6)
+            let list = Self.table(Self.run(["erasable"], timeout: Self.queryTimeout).output, columns: 6)
                 .filter { $0[2] != "ntfs" }
                 .map { ErasableVolume(id: $0[0], name: $0[1].isEmpty ? L("Untitled") : $0[1], fileSystem: $0[2],
                                       bytes: Int64($0[3]) ?? 0, model: $0[5]) }
@@ -345,10 +441,10 @@ final class DriveStore: ObservableObject {
         background {
             let result = Self.run(["check", "--tsv", drive.id])
             let found = Self.table(result.output, columns: 3).map { Finding(level: $0[0], key: $0[1], text: $0[2]) }
-            let drives = Self.loadDrives()
+            let list = Self.loadDrives()
             self.main {
                 self.busy[drive.id] = nil
-                self.drives = drives
+                self.show(list)
                 self.findings[drive.id] = found
                 if found.isEmpty {
                     self.toolResults[drive.id] = ToolResult(ok: false, title: L("First Aid couldn't look at “\(drive.name)”"),
@@ -365,10 +461,10 @@ final class DriveStore: ObservableObject {
         toolResults[drive.id] = nil
         background {
             let result = Self.run(["repair", drive.id] + (discardHibernation ? ["--discard-hibernation"] : []))
-            let drives = Self.loadDrives()
+            let list = Self.loadDrives()
             self.main {
                 self.busy[drive.id] = nil
-                self.drives = drives
+                self.show(list)
                 self.errors[drive.id] = nil
                 self.toolResults[drive.id] = ToolResult(
                     ok: result.code == 0,
@@ -385,15 +481,15 @@ final class DriveStore: ObservableObject {
         toolResults[drive.id] = nil
         background {
             let result = Self.run(["rename", drive.id, name])
-            let drives = Self.loadDrives()
+            let list = Self.loadDrives()
             self.main {
                 self.busy[drive.id] = nil
-                self.drives = drives
+                self.show(list)
                 if result.code != 0 {
                     self.toolResults[drive.id] = ToolResult(ok: false, title: L("Couldn't rename “\(drive.name)”"),
                                                             detail: Self.clean(result.output))
                 }
-                if let d = drives.first(where: { $0.id == drive.id }) { self.loadDetails(for: d) }
+                if let d = self.drives.first(where: { $0.id == drive.id }) { self.loadDetails(for: d) }
             }
         }
     }
@@ -407,16 +503,16 @@ final class DriveStore: ObservableObject {
         speed[id] = nil
         background {
             let result = Self.run(["format", id, newName, "--yes"])
-            let drives = Self.loadDrives()
+            let list = Self.loadDrives()
             self.main {
                 self.busy[id] = nil
-                self.drives = drives
+                self.show(list)
                 self.toolResults[id] = ToolResult(
                     ok: result.code == 0,
                     title: result.code == 0 ? L("“\(newName)” is ready") : L("Couldn't erase “\(oldName)”"),
                     detail: result.code == 0 ? L("An empty NTFS drive.") : Self.clean(result.output))
                 self.loadErasable()
-                if let d = drives.first(where: { $0.id == id }) { self.loadDetails(for: d) }
+                if let d = self.drives.first(where: { $0.id == id }) { self.loadDetails(for: d) }
             }
         }
     }
@@ -448,7 +544,7 @@ final class DriveStore: ObservableObject {
     func checkUnplugged() {
         guard !isPreview else { return }
         background {
-            let gone = Self.run(["stale"]).output.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+            let gone = Self.run(["stale"], timeout: Self.queryTimeout).output.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
             guard !gone.isEmpty else { return }
             self.main {
                 for name in gone {
@@ -530,7 +626,7 @@ final class DriveStore: ObservableObject {
     func refreshHealth() {
         guard !isPreview else { return }
         background {
-            let items: [HealthItem] = Self.run(["doctor", "--tsv"]).output.split(separator: "\n").compactMap {
+            let items: [HealthItem] = Self.run(["doctor", "--tsv"], timeout: Self.queryTimeout).output.split(separator: "\n").compactMap {
                 let f = $0.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
                 return f.count >= 4 ? HealthItem(id: f[0], level: f[1], title: f[2], detail: f[3]) : nil
             }
@@ -546,10 +642,10 @@ final class DriveStore: ObservableObject {
         errors[drive.id] = nil
         background {
             let result = Self.run([action.rawValue, drive.id])
-            let drives = Self.loadDrives()
+            let list = Self.loadDrives()
             self.main {
                 self.busy[drive.id] = nil
-                self.drives = drives
+                self.show(list)
                 if result.code != 0 {
                     self.errors[drive.id] = DriveError(title: action.failure(drive.name),
                                                        detail: Self.clean(result.output))
@@ -577,21 +673,19 @@ final class DriveStore: ObservableObject {
     }
 
     /// Unlock a BitLocker drive with the key the user typed, then mount it. The
-    /// key is passed to the tool through the environment, never on the command
-    /// line (where it could show up in a process listing). `recovery` chooses a
-    /// 48-digit recovery key over a user password.
+    /// key is written to the tool's standard input: never on the command line or
+    /// in the environment, where a process listing could show it. `recovery`
+    /// chooses a 48-digit recovery key over a user password.
     func unlock(_ drive: Drive, key: String, recovery: Bool) {
         guard busy[drive.id] == nil, !isPreview else { return }
         busy[drive.id] = L("Unlocking…")
         errors[drive.id] = nil
         background {
-            let result = Self.run(["unlock", drive.id],
-                                   extraEnv: ["NTFSRW_BDE_KEY": key,
-                                              "NTFSRW_BDE_KIND": recovery ? "recovery" : "password"])
-            let drives = Self.loadDrives()
+            let result = Self.run(["unlock", drive.id] + (recovery ? ["--recovery"] : []), input: key + "\n")
+            let list = Self.loadDrives()
             self.main {
                 self.busy[drive.id] = nil
-                self.drives = drives
+                self.show(list)
                 if result.code != 0 {
                     self.errors[drive.id] = DriveError(title: L("Couldn't unlock “\(drive.name)”"),
                                                        detail: Self.clean(result.output))
@@ -600,10 +694,11 @@ final class DriveStore: ObservableObject {
         }
     }
 
-    func show(banner text: String) {
+    func show(banner text: String, warning: Bool = false) {
         bannerToken += 1
         let token = bannerToken
         banner = text
+        bannerIsWarning = warning
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             if self?.bannerToken == token { self?.banner = nil }
         }
@@ -623,7 +718,7 @@ final class DriveStore: ObservableObject {
         if let i = drives.firstIndex(where: { $0.id == drive.id }) { drives[i].keepReadOnly = keep }
         guard !isPreview else { return }
         background {
-            Self.run(["policy", drive.id, keep ? "ro" : "rw"])
+            Self.run(["policy", drive.id, keep ? "ro" : "rw"], timeout: Self.queryTimeout)
             self.refresh()
         }
     }

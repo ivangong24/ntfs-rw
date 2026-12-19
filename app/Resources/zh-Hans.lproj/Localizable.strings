@@ -59,6 +59,8 @@
 "%@%% worn" = "已损耗 %@%%";
 "%lld KB clusters" = "簇大小 %lld KB";
 "Could not run %@: %@" = "无法运行 %1$@：%2$@";
+"macOS did not answer in time. If this keeps happening, restart your Mac." = "macOS 未及时响应。如果一直如此，请重新启动 Mac。";
+"macOS is not answering questions about disks right now. If this goes on, restart your Mac." = "macOS 目前没有响应有关磁盘的查询。如果持续如此，请重新启动 Mac。";
 "Untitled" = "未命名";
 "Checking the drive…" = "正在检查磁盘…";
 "First Aid couldn't look at “%@”" = "“急救”无法检查“%@”";

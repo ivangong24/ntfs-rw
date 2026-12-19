@@ -279,8 +279,8 @@
 > “$1”的 BitLocker 密码（按回车键改用恢复密钥）： 
 = 48-digit recovery key: 
 > 48 位恢复密钥： 
-= That volume is not BitLocker-encrypted.
-> 该卷未使用 BitLocker 加密。
+= First Aid and Rename are not available for a BitLocker drive.
+> 急救和重新命名不适用于 BitLocker 磁盘。
 = That key did not unlock $1.
 > 该密钥无法解锁“$1”。
 = $1 is locked by BitLocker. Unlock it with: ntfsrw unlock $2
@@ -291,5 +291,7 @@
 > “$1”不是 BitLocker 磁盘。
 = Could not unlock $1.
 > 无法解锁“$1”。
+= $1 is locked again.
+> “$1”已重新锁定。
 = $1 unlocked.
 > “$1”已解锁。
