@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     let fileSearch = FileSearch()
     var tidier: FinderTidier?
     var interceptor: MountInterceptor?
+    var ejectGuard: EjectGuard?
     var subscriptions = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -43,6 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         tidier?.start()
         interceptor = MountInterceptor(store: store)
         interceptor?.start()
+        ejectGuard = EjectGuard(store: store)
+        ejectGuard?.start()
 
         if CommandLine.arguments.contains("--settings") { showSettings() }
         if CommandLine.arguments.contains("--install") {

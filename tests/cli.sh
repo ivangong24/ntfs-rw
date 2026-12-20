@@ -93,6 +93,96 @@ if [ -f "$T/log.ok" ]; then ok "log trimmed to its newest part, same file"; else
 )
 check "mounts keep clear of each other's tenth second" "$(cat "$T/gap.out")" " 0 0 0 waited 2"
 
+# ---- ending a mount: macFUSE's process for it is found again and stopped, but
+# never once the volume is off the list of mounts (macOS is unmounting it then)
+( export NTFSRW_LIB=1 HOME="$T/home"; . "$CLI"
+  r=""
+  before=$(fuse_modules | tr '\n' ' ')
+  # stand-ins that look like the two processes to pgrep and ps; not children of this shell
+  ( ( exec -a "/x/io.macfuse.app.fsmodule.macfuse-local" sleep 60 ) & echo $! >"$T/mod.pid" )
+  ( ( exec -a "ntfs-3g /dev/disk99s1 /Volumes/Test Drive -o x" sleep 60 ) & echo $! >"$T/drv.pid" )
+  mod=$(cat "$T/mod.pid"); drv=$(cat "$T/drv.pid"); sleep 0.3
+  note_module "$drv" "$before"
+  [ "$(module_of "$drv")" = "$mod" ] && r="$r noted"
+  mv "$STATE/modules/$drv" "$T/record"                       # a mount made by an earlier version: by its time
+  [ "$(module_of "$drv")" = "$mod" ] && r="$r timed"
+  mv "$T/record" "$STATE/modules/$drv"
+  pref() { say 1; }
+  umount() { echo umount >>"$T/end.calls"; }; diskutil() { echo diskutil >>"$T/end.calls"; }
+  is_mounted() { return 1; }
+  end_mount "/Volumes/Test Drive" "$drv"; r="$r $?"; kill -0 "$mod" 2>/dev/null && r="$r left"
+  is_mounted() { kill -0 "$mod" 2>/dev/null; }               # on the list for as long as the process lives
+  END_BY=$(( $(date +%s) - 1 )); end_mount "/Volumes/Test Drive" "$drv"; r="$r $?"; kill -0 "$mod" 2>/dev/null && r="$r left"
+  END_BY=""; end_mount "/Volumes/Test Drive" "$drv"; r="$r $?"; kill -0 "$mod" 2>/dev/null || r="$r stopped"
+  [ -f "$T/end.calls" ] && r="$r unmounted"                  # the ordinary unmount is not used
+  [ -d "$STATE/ending.lock" ] && r="$r locked"
+  module_of "$drv" >/dev/null || r="$r forgotten"
+  kill "$drv" 2>/dev/null
+  echo "$r" >"$T/end.out"
+)
+check "ending a mount stops macFUSE's process, only while the volume is mounted" "$(cat "$T/end.out")" " noted timed 0 left 1 left 0 stopped forgotten"
+# ---- an eject in Finder that we ended is finished: the drive itself is ejected, or else kept out of automatic mode
+( export NTFSRW_LIB=1 HOME="$T/home"; . "$CLI"
+  r=""
+  sleep() { :; }
+  node_stamp() { cat "$T/stamp" 2>/dev/null; }
+  disk_plist() { echo plist; }; pl_get() { say disk98; }
+  diskutil() { echo "$*" >>"$T/fin.calls"; }
+  mount() { cat "$T/mount.list"; }
+  echo "1 2" >"$T/stamp"; : >"$T/mount.list"; : >"$T/fin.calls"
+  set_aside disk98s1; is_set_aside disk98s1 && r="$r aside"
+  finish_eject disk98s1 $$; r="$r $?"                        # its driver has not ended: hands off
+  [ -s "$T/fin.calls" ] || r="$r waits"
+  finish_eject disk98s1 ""; r="$r $?"; is_set_aside disk98s1 || r="$r cleared"
+  [ "$(cat "$T/fin.calls")" = "eject /dev/disk98" ] && r="$r ejected"
+  : >"$T/fin.calls"
+  echo "/dev/disk98s2 on /Volumes/Other (exfat, local)" >"$T/mount.list"     # another volume of that disk is in use
+  set_aside disk98s1; finish_eject disk98s1 ""; r="$r $?"
+  [ -s "$T/fin.calls" ] || r="$r left"; is_set_aside disk98s1 && r="$r kept"
+  echo "3 4" >"$T/stamp"                                     # plugged in again: the note was about another device
+  is_set_aside disk98s1 || r="$r stale"; [ -f "$STATE/ejected/disk98s1" ] || r="$r removed"
+  echo "$r" >"$T/fin.out"
+)
+check "an eject in Finder is finished, or the volume kept out of automatic mode" "$(cat "$T/fin.out")" " aside 1 waits 0 cleared ejected 0 left kept stale removed"
+
+# ---- macFUSE's stand-in disk for a mount we ended is ejected, and no other disk
+( export NTFSRW_LIB=1 HOME="$T/home"; . "$CLI"
+  r=""
+  mount() { cat "$T/mount.list"; }
+  hdiutil() { cat "$T/hdiutil.info"; }
+  diskutil() { echo "$*" >>"$T/standin.calls"; }
+  : >"$T/standin.calls"
+  printf '%s\n' "/dev/disk4s2 on /Volumes/Other (exfat, local)" \
+      "/dev/disk55s1 on /Volumes/My (Test) Drive (macfuse, local, nodev, fskit, mounted by me)" >"$T/mount.list"
+  printf '%s\n' "================================================" "image-path      : /var/folders/zz/T/AAAA.dmg" \
+      "/dev/disk55	GUID_partition_scheme	" "/dev/disk55s1	E7B57692	/Volumes/My (Test) Drive" \
+      "================================================" "image-path      : /Users/me/some other.dmg" "/dev/disk56	GUID_partition_scheme	" >"$T/hdiutil.info"
+  d=$(standin_of "/Volumes/My (Test) Drive"); i=$(standin_image "$d")
+  [ "$d" = disk55 ] && [ "$i" = /var/folders/zz/T/AAAA.dmg ] && r="$r found"
+  [ -z "$(standin_of /Volumes/Other)" ] && r="$r ours-only"
+  drop_standin "$d" "$i"; [ -s "$T/standin.calls" ] || r="$r mounted-kept"          # still mounted: hands off
+  echo "/dev/disk4s2 on /Volumes/Other (exfat, local)" >"$T/mount.list"
+  drop_standin disk56 "$i"; [ -s "$T/standin.calls" ] || r="$r other-kept"             # that number is another image
+  drop_standin "" ""; drop_standin disk55 ""; [ -s "$T/standin.calls" ] || r="$r unknown-kept"
+  drop_standin "$d" "$i"; [ "$(cat "$T/standin.calls")" = "eject /dev/disk55" ] && r="$r ejected"
+  echo "$r" >"$T/standin.out"
+)
+check "macFUSE's stand-in disk for an ended mount is ejected, and no other" "$(cat "$T/standin.out")" " found ours-only mounted-kept other-kept unknown-kept ejected"
+
+# ---- a drive whose mount is gone is not free before its driver has ended
+( export NTFSRW_LIB=1 HOME="$T/home"; . "$CLI"
+  r=""
+  ( ( exec -a "ntfs-3g /dev/disk97s1 /Volumes/Gone -o x" sleep 2 ) & echo $! >"$T/drv2.pid" )
+  drv=$(cat "$T/drv2.pid"); sleep 0.3
+  unmount_rw disk97s1; r="$r $?"; kill -0 "$drv" 2>/dev/null || r="$r ended"
+  unmount_rw disk97s1; r="$r $?"
+  echo "$r" >"$T/gone.out"
+)
+check "a drive is not free before its driver has ended" "$(cat "$T/gone.out")" " 0 ended 0"
+
+run release "/Volumes/no such volume" >/dev/null 2>&1; check "release: not a mount of ours" $? 2
+run flushing 1 >/dev/null 2>&1; check "flushing: not a driver of ours" $? 2
+
 # ---- Finder settings file: ours is written, a drive's own is left alone and noted
 ( export NTFSRW_LIB=1 HOME="$T/home"; . "$CLI"
   mkdir -p "$T/vol1" "$T/vol2"; echo "somebody else's" >"$T/vol2/.DS_Store"

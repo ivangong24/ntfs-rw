@@ -8,8 +8,9 @@ enum PrefKey {
     static let customIcon = "customIcon"
     static let tidyFinder = "tidyFinder"
     static let fastMount = "fastMount"      // no switch in the window: defaults write com.ntfsrw.menu fastMount -bool false
+    static let quickEject = "quickEject"    // nor for this one; the tool reads it too
     static let defaults: [String: Any] = [notifications: true, revealInFinder: false, customIcon: true,
-                                          tidyFinder: true, fastMount: true]
+                                          tidyFinder: true, fastMount: true, quickEject: true]
 }
 
 struct GeneralSettings: View {

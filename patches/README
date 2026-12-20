@@ -54,3 +54,24 @@ macos-bitlocker.patch
     verifies a key (in a forked child, since dislocker can abort on input it
     dislikes) before ntfsrw mounts through this path.
     Must be applied after macos-raw-device: it edits the same I/O code.
+
+macos-whole-dirents.patch
+    Without it, a folder of a few hundred files or more can show up incomplete
+    in Finder, ls, find and cp -R, with nothing said, while every file is
+    there. Upstream gives libfuse a directory's entries all at once and lets it
+    answer each request for a part of the listing with exactly the bytes asked
+    for, which usually ends in the middle of an entry. The module that serves a
+    volume with macFUSE's FSKit backend (5.5.0) copes with that only while
+    less than the 24 fixed bytes of the last entry are there; when they are
+    complete and the name is cut off, the request fails with EINVAL, and a
+    listing with attributes (getattrlistbulk: ls, fts, Finder) ends there. A
+    plain readdir() is not affected. Whether a folder is hit depends on nothing
+    but the lengths of the names in it: 3000 files f1.txt … f3000.txt list as
+    911, the same number with names of one length list in full.
+    With the patch the driver counts the entries out itself: libfuse gets them
+    with their positions, puts as many as fit whole into each answer and asks
+    for the rest by position. A listing is still of the folder as it was when
+    the listing began; the entries are kept per folder (the eight listed last,
+    for a minute after the last read).
+    Check: "ntfsrw selftest" lists such a folder.
+    Must be applied after macos-hidden-flag and macos-volicon-env (same file).

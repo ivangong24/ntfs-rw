@@ -545,7 +545,8 @@ final class DriveStore: ObservableObject {
         guard !isPreview else { return }
         background {
             let gone = Self.run(["stale"], timeout: Self.queryTimeout).output.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
-            guard !gone.isEmpty else { return }
+            // nothing was mounted on it (ejected, also by us after an eject in Finder): the list still changes
+            guard !gone.isEmpty else { self.main { self.refresh() }; return }
             self.main {
                 for name in gone {
                     Notifier.post(L("“\(name)” was unplugged without ejecting"),

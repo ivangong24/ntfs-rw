@@ -21,7 +21,7 @@
 
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
-VERSION=0.8.2
+VERSION=0.8.4
 
 PREFIX="${NTFSRW_PREFIX:-/usr/local/ntfs-rw}"
 NTFS3G="$PREFIX/bin/ntfs-3g"
@@ -46,7 +46,7 @@ PREFS=com.ntfsrw.menu                       # settings written by the menu bar a
 APP_BIN="${NTFSRW_APP_BIN:-/Applications/NTFS Drives.app/Contents/MacOS/NTFSDrives}"
 
 QUIET=0          # 1 when run by the launch agent: no prompts, notify instead of print
-mkdir -p "$STATE/mounts" "$STATE/keep-ro" "$STATE/failed" "$STATE/issue" "$STATE/busy" "$STATE/tidy" 2>/dev/null
+mkdir -p "$STATE/mounts" "$STATE/keep-ro" "$STATE/failed" "$STATE/issue" "$STATE/busy" "$STATE/tidy" "$STATE/modules" "$STATE/ejected" 2>/dev/null
 rm -rf "$STATE/bde" 2>/dev/null     # 0.8.0 kept BitLocker keys here while a drive was mounted; nothing does now
 
 # ---------- output ----------
@@ -195,7 +195,7 @@ bde_detect() {   # $1 = id
     # the drive is unplugged: an ordinary FAT or ExFAT drive is asked about
     # once, not on every look at the drives.
     local stamp f="$STATE/probe/$id"
-    stamp=$(stat -f '%B %i' "$dev" 2>/dev/null) || return 1
+    stamp=$(node_stamp "$id") || return 1
     [ "$(cat "$f" 2>/dev/null)" = "$stamp" ] && return 1
     [ -x "$GRANT" ] || return 1
     sudo -n "$GRANT" probe "$id" >/dev/null 2>&1
@@ -595,9 +595,10 @@ writable_mount() {   # $1 = mount point
 }
 
 mount_one_locked() {   # id, diskutil plist, name, uuid
-    local id="$1" p="$2" name="$3" uuid="$4" cur mp errf out rc i key dev
+    local id="$1" p="$2" name="$3" uuid="$4" cur mp errf out rc i key dev mods
     key="${uuid:-$id}"
     dev="/dev/$id"
+    rm -f "$STATE/ejected/$id" 2>/dev/null     # whoever asks for this mount wants the drive back
     BDE_KIND=""; BDE_KEY=""; BDE_OFFSET=""   # for run_driver; set below for BitLocker
     cur=$(pl_get "$(disk_plist "$id")" MountPoint)
 
@@ -636,10 +637,12 @@ mount_one_locked() {   # id, diskutil plist, name, uuid
     mp=$(free_mountpoint "$name")
     errf=$(mktemp -t ntfsrw)
     for i in 1 2; do
+        mods=$(fuse_modules | tr '\n' ' ')
         run_driver "$dev" "$mp" -o "$(mount_opts "$name")" >"$errf" 2>&1
         rc=$?
         if [ $rc -eq 0 ]; then wait_mounted "$mp" "$dev" || rc=99; fi
         [ $rc -eq 0 ] || break
+        note_module "$(pgrep -f "ntfs-3g $dev " | head -1)" "$mods"
         printf '%s' "$mp" >"$STATE/mounts/$id"
         # The driver mounts a drive that is not safe to write to (Windows left
         # it hibernated) read-only and reports success. That is not what was
@@ -690,21 +693,313 @@ mount_one_locked() {   # id, diskutil plist, name, uuid
     return 0
 }
 
+# ---------- ending a mount ----------
+# With the FSKit backend every mount is served by a process of macFUSE's own
+# (…fsmodule.macfuse-local) that sits between macOS and our driver. Whenever
+# macOS synchronises the volume it asks that process once for every file and
+# folder it has seen there, and the process answers each time by going through
+# all of them: the time grows with the square of their number (macOS 27.3,
+# macFUSE 5.5.0: half a minute for 6 000 files, two minutes for 13 000, hours
+# for a drive that was copied to or searched). An unmount synchronises first,
+# and Finder synchronises once more before it even asks for the unmount. All
+# that while the volume answers nobody, and Finder, which waits for it, does
+# not respond: the "Finder hangs when I eject" of a drive that has been in use
+# for a while. An unmount that finds a file open is refused only after the wait.
+#
+# So our mounts are not ended by asking macOS to unmount them. We look for
+# open files ourselves, and then stop macFUSE's process for the mount. macOS
+# takes the volume away within a second, and the driver writes out what it
+# holds, closes the NTFS volume and ends, as it does after any unmount.
+# Nothing is lost by that: what a program writes is with our driver the moment
+# it is written. Stopping the process right after writing (files still open,
+# or changed through a memory mapping), and while Finder was synchronising,
+# left every byte in place and a clean volume in tests.
+#
+# It must be done before macOS starts to unmount, never during: when the
+# process goes while the unmount is under way, the unmount never returns, the
+# volume's place in /Volumes blocks whoever looks at it, and only a restart of
+# the Mac clears that. A volume that is being unmounted is no longer on the
+# list of mounts, and that is checked right before the process is stopped;
+# the menu bar app, which macOS asks before Finder's unmount begins, ends the
+# mount at that moment ("release" below) and only then lets macOS go on.
+#
+# Switch off with: defaults write com.ntfsrw.menu quickEject -bool false
+
+fuse_modules() { pgrep -u "$(id -u)" -f 'fsmodule\.macfuse-local' 2>/dev/null; }
+started() { LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//'; }      # "Sat Dec 19 18:11:40 2026"
+start_time() { LC_ALL=C date -j -f '%a %b %d %T %Y' "$(started "$1")" +%s 2>/dev/null; }
+
+# Driver $1 has just made a mount: note which of macFUSE's processes serves it,
+# the one that was not there before ($2 = those that were).
+note_module() {
+    local new="" p n=0
+    case "$1" in ''|*[!0-9]*) return 0 ;; esac
+    mkdir -p "$STATE/modules" 2>/dev/null
+    for p in "$STATE/modules"/*; do                 # of drivers that have ended
+        [ -f "$p" ] && ! kill -0 "$(basename "$p")" 2>/dev/null && rm -f "$p"
+    done
+    for p in $(fuse_modules); do
+        case " $2 " in *" $p "*) ;; *) new="$p"; n=$((n + 1)) ;; esac
+    done
+    [ $n = 1 ] && printf '%s %s\n' "$new" "$(started "$new")" >"$STATE/modules/$1" 2>/dev/null
+    return 0
+}
+
+# The pid of macFUSE's process for the mount of driver $1, when that is certain:
+# the one noted when it was mounted; for a mount made by an earlier version,
+# the only one that was started in the driver's first 20 seconds.
+module_of() {
+    local f="$STATE/modules/$1" pid="" when="" t0 t p found="" n=0
+    if [ -f "$f" ]; then
+        read -r pid when <"$f"
+        case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$(started "$pid")" = "$when" ] || return 1      # not another process with that number
+        ps -o command= -p "$pid" 2>/dev/null | grep -q 'fsmodule\.macfuse-local' || return 1
+        say "$pid"; return 0
+    fi
+    t0=$(start_time "$1"); [ -n "$t0" ] || return 1
+    for p in $(pgrep -u "$(id -u)" -f 'ntfs-3g /' 2>/dev/null); do     # another mount of ours at that moment: not certain
+        [ "$p" = "$1" ] && continue
+        t=$(start_time "$p"); [ -n "$t" ] || continue
+        [ $((t - t0)) -gt -25 ] && [ $((t - t0)) -lt 25 ] && return 1
+    done
+    for p in $(fuse_modules); do
+        t=$(start_time "$p"); [ -n "$t" ] || continue
+        [ $((t - t0)) -ge -1 ] && [ $((t - t0)) -le 20 ] && { found="$p"; n=$((n + 1)); }
+    done
+    [ $n = 1 ] && say "$found"
+}
+
+# The programs that have a file open on volume $1, or are working in one of
+# its folders, on one line. Those of macOS that let go when a volume is
+# unmounted do not count.
+holders() {
+    lsof -F c -- "$1" 2>/dev/null | sed -n 's/^c//p' | sort -u |
+        grep -v -x -E 'mds|mds_stores|mdworker.*|mdsync|fseventsd|QuickLook.*|quicklookd|com\.apple\.quicklook.*' |
+        tr '\n' ',' | sed 's/,$//; s/,/, /g'
+}
+
+# One at a time: the app, asked by macOS before an unmount, and an eject from
+# the command line must not cross.
+ENDLOCK=""
+end_lock() {
+    local i
+    ENDLOCK="$STATE/ending.lock"
+    for i in $(seq 1 100); do
+        mkdir "$ENDLOCK" 2>/dev/null && return 0
+        [ -n "$(find "$ENDLOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$ENDLOCK" 2>/dev/null     # left behind
+        sleep 0.1
+    done
+    ENDLOCK=""
+}
+end_unlock() { [ -n "$ENDLOCK" ] && rmdir "$ENDLOCK" 2>/dev/null; ENDLOCK=""; }
+
+# End the mount at $1, which driver $2 serves ($3 = force: it is not ours to
+# ask who has files open, the drive is gone). Returns 0 once the volume is off
+# the list of mounts; UMOUNT_SAID is what macOS said if it is not. With END_BY
+# set (a time in seconds), macFUSE's process is not stopped later than that:
+# whoever waits for us may by then have gone on without us.
+# macFUSE shows macOS a small disk image in place of the drive (the device a
+# volume of ours is mounted from) and takes it away again when the volume is
+# unmounted. That it cannot do once its process has been stopped: the image
+# would stay attached until the Mac is restarted, one more with every eject. So
+# it is noted before the process is stopped, and ejected after.
+standin_of() {   # mount point -> diskN
+    mount | M=" on $1 (macfuse" awk 'index($0, ENVIRON["M"]) && $1 ~ /^\/dev\/disk[0-9]+s[0-9]+$/ {
+        sub(/^\/dev\//, "", $1); sub(/s[0-9]+$/, "", $1); print $1; exit }'
+}
+standin_image() {   # diskN -> the file it is an image of
+    hdiutil info 2>/dev/null | awk -v d="/dev/$1" '/^image-path/ { sub(/^image-path *: */, ""); p = $0 } $1 == d { print p; exit }'
+}
+drop_standin() {   # diskN, its image as noted
+    [ -n "$1" ] && [ -n "$2" ] || return 0
+    [ "$(standin_image "$1")" = "$2" ] || return 0          # gone, or that number belongs to another disk by now
+    mount | grep -q "^/dev/$1s[0-9]* on " && return 0
+    diskutil eject "/dev/$1" >/dev/null 2>&1
+}
+
+UMOUNT_SAID=""
+END_BY=""
+STANDIN_DISK=""; STANDIN_IMAGE=""      # of the mount end_mount has just ended
+LEAVE_STANDIN=""                       # set: end_mount leaves it to its caller
+end_mount() {   # mount point, driver pid, [force]
+    local mp="$1" pid="$2" mod="" i rc=1
+    UMOUNT_SAID=""; STANDIN_DISK=""; STANDIN_IMAGE=""
+    if [ "$(pref quickEject 1)" = 1 ] && [ -n "$pid" ] && mod=$(module_of "$pid") && [ -n "$mod" ]; then
+        end_lock
+        if [ -n "$END_BY" ] && [ "$(date +%s)" -gt "$END_BY" ]; then
+            :                                           # too late to be sure nobody is unmounting
+        elif ! is_mounted "$mp"; then
+            rc=0                                        # gone, or macOS is unmounting it: hands off
+        else
+            STANDIN_DISK=$(standin_of "$mp")
+            [ -n "$STANDIN_DISK" ] && STANDIN_IMAGE=$(standin_image "$STANDIN_DISK")
+            kill -KILL "$mod" 2>/dev/null
+            for i in $(seq 1 75); do is_mounted "$mp" || { rc=0; break; }; sleep 0.2; done
+            [ $rc = 0 ] && [ -z "$LEAVE_STANDIN" ] && drop_standin "$STANDIN_DISK" "$STANDIN_IMAGE"
+        fi
+        end_unlock
+        return $rc
+    fi
+    # A mount whose process of macFUSE's is not known for certain: the ordinary way.
+    if [ -n "${3:-}" ]; then
+        UMOUNT_SAID=$(umount -f "$mp" 2>&1) || UMOUNT_SAID=$(diskutil unmount force "$mp" 2>&1)
+    else
+        UMOUNT_SAID=$(umount "$mp" 2>&1) || UMOUNT_SAID=$(diskutil unmount "$mp" 2>&1)
+    fi
+}
+
 # Unmount our read-write mount of $1 and wait for ntfs-3g to finish flushing.
 unmount_rw() {
-    local id="$1" mp pid i out
-    mp=$(rw_mountpoint "$id") || return 0
+    local id="$1" mp pid i who
+    if ! mp=$(rw_mountpoint "$id"); then
+        # Not mounted. If its driver is still there, the mount has only just been
+        # ended, or macOS is unmounting it: the drive is not free before the
+        # driver has closed the volume.
+        pid=$(driver_pid "$id") || return 0
+        for i in $(seq 1 120); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.5; done
+        err "ntfs-3g is still writing to $id — do not unplug yet."; return 1
+    fi
     pid=$(driver_pid "$id")
-    out=$(umount "$mp" 2>&1) || out=$(diskutil unmount "$mp" 2>&1) || {
+    who=$(holders "$mp")
+    if [ -n "$who" ]; then
         err "Could not unmount $mp — a file on it is probably open."
-        say "  $out" >&2; return 1; }
+        say "  $who" >&2; return 1
+    fi
+    end_mount "$mp" "$pid" || {
+        err "Could not unmount $mp — a file on it is probably open."
+        [ -n "$UMOUNT_SAID" ] && say "  $UMOUNT_SAID" >&2
+        return 1; }
     if [ -n "$pid" ]; then
         for i in $(seq 1 120); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
         kill -0 "$pid" 2>/dev/null &&
             { err "ntfs-3g is still writing to $id — do not unplug yet."; return 1; }
     fi
     rm -f "$STATE/mounts/$id" "$STATE/tidy/$id"
+    [ -n "$pid" ] && rm -f "$STATE/modules/$pid"
     return 0
+}
+
+# The device of our mount at $1.
+id_of_mount() {
+    local f id=""
+    for f in "$STATE/mounts"/*; do
+        [ -f "$f" ] && [ "$(cat "$f")" = "$1" ] && id=$(basename "$f")
+    done
+    [ -n "$id" ] && say "$id"
+}
+
+# End our mount of $1 at $2 for the app (see the two commands below): 0 = the
+# volume is gone, 1 = it stays (the programs with files open on it are
+# printed), 2 = not ours to end this way.
+release_mount() {   # id, mount point, why (for the log)
+    local id="$1" mp="$2" pid who i
+    [ "$(pref quickEject 1)" = 1 ] || return 2
+    pid=$(driver_pid "$id") || return 2
+    module_of "$pid" >/dev/null && is_mounted "$mp" || return 2
+    who=$(holders "$mp")
+    [ -z "$who" ] || { say "$who"; return 1; }
+    LEAVE_STANDIN=1         # macOS may be in the middle of a request about that very disk: later, in finish_eject
+    end_mount "$mp" "$pid" || { LEAVE_STANDIN=""; return 1; }
+    LEAVE_STANDIN=""
+    for i in 1 2 3 4 5 6; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    kill -0 "$pid" 2>/dev/null || rm -f "$STATE/mounts/$id" "$STATE/tidy/$id" "$STATE/modules/$pid"
+    logline "$id ($mp): $3"
+    set_aside "$id"
+    ( PLCACHE=""; finish_eject "$id" "$pid" "$STANDIN_DISK" "$STANDIN_IMAGE" </dev/null >/dev/null 2>&1 & )     # not waited for: macOS is waiting for us
+    return 0
+}
+
+# Finder ejects what macFUSE shows it in place of the drive, never the drive
+# itself. After an eject there that we ended, the drive would stay connected
+# with nothing mounted, and automatic mode would make it writable again the
+# next time anything at all is mounted on this Mac: behind the back of somebody
+# who is about to unplug it. So the eject is finished the way "eject" does it:
+# once the driver has closed the volume, the drive itself is ejected. Where
+# that cannot be (another volume of that disk is in use), a note keeps
+# automatic mode away from the volume until it is plugged in again or somebody
+# asks for it to be mounted.
+# The device node of $1 as it is now, to tell this drive from the next one to
+# get that number: nodes are numbered anew each time a drive is connected. The
+# numbers start again when the Mac does, hence the time it was started.
+node_stamp() {
+    local i
+    i=$(stat -f %i "/dev/$1" 2>/dev/null) && [ -n "$i" ] || return 1
+    say "$(sysctl -n kern.boottime 2>/dev/null | awk '{ print $4 }' | tr -d ,) $i"
+}
+set_aside() {
+    local s; s=$(node_stamp "$1")
+    [ -n "$s" ] && mkdir -p "$STATE/ejected" 2>/dev/null && say "$s" >"$STATE/ejected/$1" 2>/dev/null
+    return 0
+}
+is_set_aside() {
+    local f="$STATE/ejected/$1" s
+    [ -f "$f" ] || return 1
+    s=$(node_stamp "$1")
+    [ -n "$s" ] && [ "$(cat "$f" 2>/dev/null)" = "$s" ] && return 0
+    rm -f "$f"; return 1
+}
+
+# Is a volume of disk $1 other than $2 mounted, by macOS or by us?
+disk_in_use() {
+    local f o
+    mount | grep -q "^/dev/$1s[0-9][0-9]* on " && return 0
+    for f in "$STATE/mounts/$1"s*; do
+        [ -f "$f" ] || continue
+        o=$(basename "$f")
+        [ "$o" != "$2" ] && rw_mountpoint "$o" >/dev/null && return 0
+    done
+    return 1
+}
+
+finish_eject() {   # id, driver pid, [macFUSE's stand-in disk, its image]
+    local id="$1" pid="$2" parent i
+    sleep 1                                              # let macOS finish with what Finder asked of it
+    drop_standin "${3:-}" "${4:-}"                       # if Finder has not ejected it itself
+    case "$pid" in ''|*[!0-9]*) ;; *)
+        for i in $(seq 1 120); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+        kill -0 "$pid" 2>/dev/null && return 1           # still writing: the drive stays connected
+        rm -f "$STATE/mounts/$id" "$STATE/tidy/$id" "$STATE/modules/$pid" ;;
+    esac
+    is_set_aside "$id" || return 0                       # unplugged, or mounted again, in the meantime
+    parent=$(pl_get "$(disk_plist "$id")" ParentWholeDisk); [ -n "$parent" ] || parent="$id"
+    disk_in_use "$parent" "$id" && return 0
+    diskutil eject "/dev/$parent" >/dev/null 2>&1 || return 1
+    rm -f "$STATE/ejected/$id"
+    logline "$id: ejected, safe to unplug"
+}
+
+# For the menu bar app, which macOS asks before Finder unmounts a volume: end
+# our mount at $1 our way first, so that the unmount macOS then does finds
+# nothing it has to wait for (see "ending a mount" above). macOS waits ten
+# seconds for the app's answer and then goes on without it, so macFUSE's
+# process is not stopped once five have passed. Exit status as release_mount.
+cmd_release() {   # mount point
+    local mp="${1%/}" id
+    END_BY=$(( $(date +%s) + 5 ))
+    [ -n "$mp" ] && id=$(id_of_mount "$mp") || return 2
+    release_mount "$id" "$mp" "ended as Finder asked to unmount it"
+}
+
+# For the menu bar app, when it sees macFUSE's process for the mount of driver
+# $1 busy for seconds while the driver has next to nothing to do: that is what
+# synchronising a volume looks like. If Finder is doing it because the volume
+# is being ejected there (it synchronises before it asks for the unmount, and
+# that is the long wait), end the mount now. Prints the volume's name then.
+cmd_flushing() {   # driver pid
+    local pid="$1" f id="" mp out
+    case "$pid" in ''|*[!0-9]*) return 64 ;; esac
+    for f in "$STATE/mounts"/*; do
+        [ -f "$f" ] && [ "$(driver_pid "$(basename "$f")")" = "$pid" ] && id=$(basename "$f")
+    done
+    [ -n "$id" ] && mp=$(rw_mountpoint "$id") || return 2
+    out=$(mktemp -t ntfsrw-finder) || return 2
+    sample Finder 1 -mayDie -file "$out" >/dev/null 2>&1
+    grep -q 'TFSVolumeInfo::Eject' "$out" 2>/dev/null && grep -q 'TFSVolumeInfo::LowLevelFlush' "$out" 2>/dev/null ||
+        { rm -f "$out"; return 2; }
+    rm -f "$out"
+    release_mount "$id" "$mp" "ended while Finder was synchronising it to eject it" >/dev/null || return 1
+    say "$(basename "$mp")"
 }
 
 # ---------- commands ----------
@@ -886,6 +1181,7 @@ cmd_automount() {   # [diskNsM]
     for id in $ids; do
         rw_mountpoint "$id" >/dev/null && continue
         is_busy "$id" && { only=""; continue; }      # First Aid, Rename or Erase has it
+        [ -z "$only" ] && is_set_aside "$id" && continue     # ejected in Finder and still connected
         p=$(disk_plist "$id"); uuid=$(pl_get "$p" VolumeUUID)
         [ -n "$uuid" ] && [ -e "$STATE/keep-ro/$uuid" ] && continue
         # a failed attempt remounts read-only, which fires the agent again: back off briefly
@@ -1053,6 +1349,21 @@ cmd_selftest() {
             ok "Extended attributes (Finder tags and the like) are kept."
         else
             err "Extended attributes were not kept."; rc=1
+        fi
+        # Some hundred files with names of every length must all be listed the
+        # way Finder, ls and cp read a folder: macFUSE's process gives up on
+        # the listing at a name our driver's answer cuts off (see
+        # patches/README, macos-whole-dirents).
+        msg "Listing a folder of 600 files…"
+        mkdir "$mp/many" 2>/dev/null
+        for i in $(seq 1 600); do
+            : >"$mp/many/$(printf 'abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz' | cut -c1-$((1 + i % 50)))-$i" 2>/dev/null
+        done
+        i=$(ls "$mp/many" 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$i" = 600 ]; then
+            ok "All 600 are listed."
+        else
+            err "Only $i of the 600 are listed. Folders on your drives would show up incomplete in Finder: reinstall with install.sh."; rc=1
         fi
     else
         err "Data read back does NOT match what was written. Do not use this setup on real drives."; rc=1
@@ -1407,7 +1718,7 @@ cmd_stale() {
         [ -e "/dev/$id" ] && continue
         mp=$(cat "$f")
         pid=$(driver_pid "$id")
-        [ -n "$mp" ] && is_mounted "$mp" && { umount -f "$mp" 2>/dev/null || diskutil unmount force "$mp" >/dev/null 2>&1; }
+        [ -n "$mp" ] && is_mounted "$mp" && end_mount "$mp" "$pid" force
         [ -n "$pid" ] && { sleep 1; kill "$pid" 2>/dev/null; }
         rm -f "$f"
         rm -f "$STATE/tidy/$id"
@@ -1525,6 +1836,8 @@ case "${1:-}" in
     format|erase)      shift; cmd_format "$@" ;;
     erasable)          cmd_erasable ;;
     stale)             cmd_stale ;;
+    release)           cmd_release "${2:-}" ;;
+    flushing)          cmd_flushing "${2:-}" ;;
     speedtest|speed)   cmd_speedtest "${2:-}" ;;
     find|search)       shift; cmd_find "$@" ;;
     selftest|test)     cmd_selftest ;;

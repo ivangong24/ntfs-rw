@@ -173,6 +173,12 @@
 > 扩展属性（访达标签等）得以保留。
 = Extended attributes were not kept.
 > 扩展属性未能保留。
+= Listing a folder of 600 files…
+> 正在列出包含 600 个文件的文件夹…
+= All 600 are listed.
+> 600 个文件全部列出。
+= Only $1 of the 600 are listed. Folders on your drives would show up incomplete in Finder: reinstall with install.sh.
+> 600 个文件中只列出了 $1 个。磁盘上的文件夹在访达中会显示不全：请用 install.sh 重新安装。
 = Data read back does NOT match what was written. Do not use this setup on real drives.
 > 读回的数据与写入的内容不一致。请勿在真实磁盘上使用当前这套安装。
 = Self-test passed.
