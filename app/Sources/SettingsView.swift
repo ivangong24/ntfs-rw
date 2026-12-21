@@ -9,8 +9,10 @@ enum PrefKey {
     static let tidyFinder = "tidyFinder"
     static let fastMount = "fastMount"      // no switch in the window: defaults write com.ntfsrw.menu fastMount -bool false
     static let quickEject = "quickEject"    // nor for this one; the tool reads it too
+    static let noCaseTwins = "noCaseTwins"  // the tool reads it when it mounts
     static let defaults: [String: Any] = [notifications: true, revealInFinder: false, customIcon: true,
-                                          tidyFinder: true, fastMount: true, quickEject: true]
+                                          tidyFinder: true, fastMount: true, quickEject: true,
+                                          noCaseTwins: true]
 }
 
 struct GeneralSettings: View {
@@ -19,6 +21,7 @@ struct GeneralSettings: View {
     @AppStorage(PrefKey.revealInFinder) private var revealInFinder = false
     @AppStorage(PrefKey.customIcon) private var customIcon = true
     @AppStorage(PrefKey.tidyFinder) private var tidyFinder = true
+    @AppStorage(PrefKey.noCaseTwins) private var noCaseTwins = true
     @AppStorage(Language.key) private var language = ""
 
     var body: some View {
@@ -42,6 +45,13 @@ struct GeneralSettings: View {
                     Text("Shows the sidebar and your default Finder view straight away. Finder would otherwise open these drives in a bare icon window. A small hidden Finder settings file (.DS_Store) is kept on the drive for this.")
                 }
             } header: { Text("Finder") }
+
+            Section {
+                Toggle(isOn: $noCaseTwins) {
+                    Text("Refuse names that Windows cannot tell apart")
+                    Text("In one folder, Windows takes “Report.txt” and “report.txt” for the same name and can open only one of them. With this on, the second of two such names is not created. Takes effect the next time a drive is made writable.")
+                }
+            } header: { Text("Windows") }
 
             Section {
                 Toggle(isOn: $customIcon) {

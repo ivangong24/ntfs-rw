@@ -1,0 +1,244 @@
+--- a/src/ntfs-3g.c
++++ b/src/ntfs-3g.c
+@@ -2275,7 +2275,39 @@
+ }
+ 
+ #endif
++
++/*
++ *		Names that differ in case only (option no_case_twins)
++ *
++ *	NTFS keeps names apart by their case and so does this driver, but
++ *	Windows does not: of "Report.txt" and "report.txt" in one folder
++ *	it can open only one. With the option no such second name is made:
++ *	creating it, linking to it or renaming to it fails with EEXIST.
++ *	Names are still found by their exact spelling only (see
++ *	patches/README for why they are not found in any case).
++ *
++ *	Returns TRUE if the directory has a name that Windows would take
++ *	for this one, with the inode it belongs to in *inum
++ */
+ 
++static BOOL ntfs_fuse_renaming = FALSE;	/* rename has done the check */
++
++static BOOL ntfs_fuse_case_twin(ntfs_inode *dir_ni, const ntfschar *uname,
++		int uname_len, u64 *inum)
++{
++	u64 mref;
++
++	if (!ctx->no_case_twins || !NVolCaseSensitive(ctx->vol))
++		return (FALSE);
++	NVolClearCaseSensitive(ctx->vol);	/* for this one search */
++	mref = ntfs_inode_lookup_by_name(dir_ni, uname, uname_len);
++	NVolSetCaseSensitive(ctx->vol);
++	if (mref == (u64)-1)
++		return (FALSE);
++	*inum = MREF(mref);
++	return (TRUE);
++}
++
+ static int ntfs_fuse_create(const char *org_path, mode_t typemode, dev_t dev,
+ 		const char *target, struct fuse_file_info *fi)
+ {
+@@ -2325,6 +2357,21 @@
+ 			res = -EPERM;
+ 		goto exit;
+ 	}
++	if (ctx->no_case_twins) {
++		u64 twin;
++
++		if (ntfs_fuse_case_twin(dir_ni, uname, uname_len, &twin)) {
++			free(path);
++			/*
++			 * Not EEXIST for a file: macOS has just looked
++			 * for the name and not found it, and on EEXIST
++			 * it looks and creates again, for ever.
++			 */
++			res = ((S_ISDIR(type) || S_ISLNK(type))
++					? -EEXIST : -EINVAL);
++			goto exit;
++		}
++	}
+ #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
+ 		/* make sure parent directory is writeable and executable */
+ 	if (!ntfs_fuse_fill_security_context(&security)
+@@ -2617,6 +2664,14 @@
+ 		goto exit;
+ 	}
+ 
++	if (ctx->no_case_twins && !ntfs_fuse_renaming) {
++		u64 twin;
++
++		if (ntfs_fuse_case_twin(dir_ni, uname, uname_len, &twin)) {
++			res = -EEXIST;
++			goto exit;
++		}
++	}
+ #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
+ 	samedir = !strncmp(old_path, path, strlen(path))
+ 			&& (old_path[strlen(path)] == '/');
+@@ -2897,7 +2952,7 @@
+ 	return 	ret;
+ }
+ 
+-static int ntfs_fuse_rename(const char *old_path, const char *new_path)
++static int ntfs_fuse_rename_plain(const char *old_path, const char *new_path)
+ {
+ 	int ret, stream_name_len;
+ 	char *path = NULL;
+@@ -2967,8 +3022,117 @@
+ 	if (stream_name_len)
+ 		free(stream_name);
+ 	return ret;
++}
++
++/*
++ *		May old_path be renamed to new_path on a volume that is to
++ *	have no names that differ in case only ?
++ *
++ *	Yes if no name there is like the new one, if the new name itself
++ *	is there (it is replaced, as ever), or if the name like it is the
++ *	old one: "Report.txt" may become "report.txt".
++ *
++ *	Returns 0 if so, or a negative error code
++ */
++
++static int ntfs_fuse_rename_twin(const char *old_path, const char *new_path)
++{
++	const char *old_name, *new_name;
++	ntfschar *uold = (ntfschar*)NULL;
++	ntfschar *unew = (ntfschar*)NULL;
++	char *dir = (char*)NULL;
++	ntfs_inode *ni;
++	u64 old_dir, new_dir, twin;
++	int uold_len, unew_len, len;
++	int ret = 0;
++
++	if (ntfs_fuse_is_named_data_stream(old_path)
++	    || ntfs_fuse_is_named_data_stream(new_path))
++		return (0);
++	old_name = strrchr(old_path, '/');
++	new_name = strrchr(new_path, '/');
++	if (!old_name || !new_name)
++		return (0);
++	old_name++;
++	new_name++;
++	uold_len = ntfs_mbstoucs(old_name, &uold);
++	unew_len = ntfs_mbstoucs(new_name, &unew);
++	if ((uold_len <= 0) || (unew_len <= 0))
++		goto out;	/* the rename itself says what is wrong */
++		/* the directory of the new name: is a name like it there ? */
++	len = new_name - new_path;
++	dir = (char*)ntfs_malloc(len + 1);
++	if (!dir) {
++		ret = -errno;
++		goto out;
++	}
++	memcpy(dir, new_path, len);
++	dir[len] = 0;
++	ni = ntfs_pathname_to_inode(ctx->vol, NULL, dir);
++	if (!ni)
++		goto out;
++	new_dir = ni->mft_no;
++	if (!ntfs_fuse_case_twin(ni, unew, unew_len, &twin)) {
++		ntfs_inode_close(ni);
++		goto out;
++	}
++	ntfs_inode_close(ni);
++		/* the new name itself ? */
++	ni = ntfs_pathname_to_inode(ctx->vol, NULL, new_path);
++	if (ni) {
++		ntfs_inode_close(ni);
++		goto out;
++	}
++		/* the old name, in the same directory ? */
++	ret = -EEXIST;
++	if (!ntfs_names_are_equal(uold, uold_len, unew, unew_len,
++			IGNORE_CASE, ctx->vol->upcase, ctx->vol->upcase_len))
++		goto out;
++	free(dir);
++	len = old_name - old_path;
++	dir = (char*)ntfs_malloc(len + 1);
++	if (!dir) {
++		ret = -errno;
++		goto out;
++	}
++	memcpy(dir, old_path, len);
++	dir[len] = 0;
++	ni = ntfs_pathname_to_inode(ctx->vol, NULL, dir);
++	if (!ni)
++		goto out;
++	old_dir = ni->mft_no;
++	ntfs_inode_close(ni);
++	if (old_dir != new_dir)
++		goto out;
++	ni = ntfs_pathname_to_inode(ctx->vol, NULL, old_path);
++	if (!ni)
++		goto out;
++	if (ni->mft_no == twin)
++		ret = 0;
++	ntfs_inode_close(ni);
++out :
++	free(uold);
++	free(unew);
++	free(dir);
++	return (ret);
+ }
+ 
++static int ntfs_fuse_rename(const char *old_path, const char *new_path)
++{
++	int ret;
++
++	if (!ctx->no_case_twins)
++		return (ntfs_fuse_rename_plain(old_path, new_path));
++	ret = ntfs_fuse_rename_twin(old_path, new_path);
++	if (!ret) {
++			/* it links and unlinks: no more checks on the way */
++		ntfs_fuse_renaming = TRUE;
++		ret = ntfs_fuse_rename_plain(old_path, new_path);
++		ntfs_fuse_renaming = FALSE;
++	}
++	return (ret);
++}
++
+ static int ntfs_fuse_mkdir(const char *path,
+ 		mode_t mode)
+ {
+--- a/src/ntfs-3g_common.c
++++ b/src/ntfs-3g_common.c
+@@ -102,6 +102,7 @@
+ 	{ "hide_dot_files", OPT_HIDE_DOT_FILES, FLGOPT_BOGUS },
+ 	{ "ignore_case", OPT_IGNORE_CASE, FLGOPT_BOGUS },
+ 	{ "windows_names", OPT_WINDOWS_NAMES, FLGOPT_BOGUS },
++	{ "no_case_twins", OPT_NO_CASE_TWINS, FLGOPT_BOGUS },
+ 	{ "compression", OPT_COMPRESSION, FLGOPT_BOGUS },
+ 	{ "nocompression", OPT_NOCOMPRESSION, FLGOPT_BOGUS },
+ 	{ "silent", OPT_SILENT, FLGOPT_BOGUS },
+@@ -419,6 +420,9 @@
+ 				break;
+ 			case OPT_WINDOWS_NAMES :
+ 				ctx->windows_names = TRUE;
++				break;
++			case OPT_NO_CASE_TWINS :
++				ctx->no_case_twins = TRUE;
+ 				break;
+ 			case OPT_IGNORE_CASE :
+ 				if (low_fuse)
+--- a/src/ntfs-3g_common.h
++++ b/src/ntfs-3g_common.h
+@@ -68,6 +68,7 @@
+ 	OPT_HIDE_DOT_FILES,
+ 	OPT_IGNORE_CASE,
+ 	OPT_WINDOWS_NAMES,
++	OPT_NO_CASE_TWINS,
+ 	OPT_COMPRESSION,
+ 	OPT_NOCOMPRESSION,
+ 	OPT_SILENT,
+@@ -145,6 +146,7 @@
+ 	BOOL hide_hid_files;
+ 	BOOL hide_dot_files;
+ 	BOOL windows_names;
++	BOOL no_case_twins;
+ 	BOOL ignore_case;
+ 	BOOL compression;
+ 	BOOL acl;

@@ -151,6 +151,9 @@
 "Open drives like ordinary folders in Finder" = "在访达中像普通文件夹一样打开磁盘";
 "Shows the sidebar and your default Finder view straight away. Finder would otherwise open these drives in a bare icon window. A small hidden Finder settings file (.DS_Store) is kept on the drive for this." = "直接显示边栏和你的默认访达显示方式。否则访达会用一个简单的图标窗口打开这些磁盘。为此磁盘上会保留一个隐藏的访达设置小文件（.DS_Store）。";
 "Finder" = "访达";
+"Refuse names that Windows cannot tell apart" = "拒绝 Windows 无法区分的名称";
+"In one folder, Windows takes “Report.txt” and “report.txt” for the same name and can open only one of them. With this on, the second of two such names is not created. Takes effect the next time a drive is made writable." = "在同一个文件夹中，Windows 会把“Report.txt”和“report.txt”当作同一个名称，只能打开其中一个。开启后，不会创建这样的第二个名称。下次将磁盘设为可写入时生效。";
+"Windows" = "Windows";
 "Use the NTFS Drives icon on the desktop" = "在桌面上使用 NTFS Drives 图标";
 "Takes effect the next time a drive is made writable. Nothing is saved onto the drive." = "下次将磁盘设为可写入时生效。不会在磁盘上存储任何内容。";
 "Appearance" = "外观";

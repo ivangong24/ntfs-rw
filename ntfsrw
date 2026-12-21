@@ -21,7 +21,7 @@
 
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
-VERSION=0.8.4
+VERSION=0.8.5
 
 PREFIX="${NTFSRW_PREFIX:-/usr/local/ntfs-rw}"
 NTFS3G="$PREFIX/bin/ntfs-3g"
@@ -35,14 +35,14 @@ GRANT="${NTFSRW_GRANT:-$PREFIX/libexec/ntfsrw-grant}"
 BACKEND="${NTFSRW_BACKEND:-fskit}"          # fskit (no kernel extension) or vfs (macFUSE kext)
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
-STATE="$HOME/Library/Application Support/ntfs-rw"
+STATE="${NTFSRW_STATE:-$HOME/Library/Application Support/ntfs-rw}"     # NTFSRW_STATE: a folder of their own for tests
 LOG="$HOME/Library/Logs/ntfsrw.log"
 AGENT_LABEL=com.ntfsrw.automount
 AGENT_PLIST="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
 MACFUSE_FS=/Library/Filesystems/macfuse.fs
 LIBFUSE=/usr/local/lib/libfuse.2.dylib
 ICON="$PREFIX/share/Volume.icns"            # desktop icon for writable drives
-PREFS=com.ntfsrw.menu                       # settings written by the menu bar app
+PREFS="${NTFSRW_PREFS:-com.ntfsrw.menu}"       # NTFSRW_PREFS: settings of their own for tests
 APP_BIN="${NTFSRW_APP_BIN:-/Applications/NTFS Drives.app/Contents/MacOS/NTFSDrives}"
 
 QUIET=0          # 1 when run by the launch agent: no prompts, notify instead of print
@@ -104,7 +104,8 @@ logline() { trim_log; printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/n
 # macOS 27.3, macFUSE 5.5). So a mount never starts 8 to 15 seconds after
 # another of ours: it waits that moment out.
 mount_gap() {
-    local f="$STATE/mount-times" now t age wait keep
+    # one list for this Mac, whatever state folder a test works in
+    local f="$HOME/Library/Application Support/ntfs-rw/mount-times" now t age wait keep
     while :; do
         now=$(date +%s); wait=0; keep=""
         for t in $(cat "$f" 2>/dev/null); do
@@ -492,6 +493,10 @@ reveal() {   # $1 = mount point
 mount_opts() {   # $1 = volume name
     local o="volname=$1,local,noatime,streams_interface=openxattr,windows_names,big_writes,hide_dot_files"
     o="$o,uid=$(id -u),gid=$(id -g),umask=022"
+    # Windows cannot tell "Report.txt" from "report.txt" in one folder: no such
+    # second name is made (patches/README, macos-no-case-twins). Switch off in
+    # the app's Settings, or: defaults write com.ntfsrw.menu noCaseTwins -bool false
+    [ "$(pref noCaseTwins 1)" = 1 ] && o="$o,no_case_twins"
     [ "$BACKEND" = fskit ] && o="backend=fskit,$o"
     [ -n "${NTFSRW_EXTRA_OPTS:-}" ] && o="$o,$NTFSRW_EXTRA_OPTS"
     say "$o"
@@ -563,6 +568,7 @@ mount_one() {
     uuid=$(pl_get "$p" VolumeUUID)
 
     if mp=$(rw_mountpoint "$id"); then
+        ensure_guard
         [ "$QUIET" = 1 ] || ok "$name is already writable at $mp"
         return 0
     fi
@@ -685,6 +691,7 @@ mount_one_locked() {   # id, diskutil plist, name, uuid
     done
     rm -f "$STATE/issue/$key"
     [ -n "$uuid" ] && rm -f "$STATE/failed/$uuid"
+    ensure_guard
     ok "$name is writable at $mp"
     notify "$name is ready — you can read and write."
     if [ "$QUIET" = 1 ] || [ -n "${NTFSRW_FROM_APP:-}" ]; then
@@ -969,6 +976,72 @@ finish_eject() {   # id, driver pid, [macFUSE's stand-in disk, its image]
     logline "$id: ejected, safe to unplug"
 }
 
+# The two unmounts that are not ours to start, an eject in Finder and the one
+# macOS does when you log out, restart or shut down, are quick only if
+# somebody ends the mount our way before they begin. The menu bar app does
+# that ("release", "flushing" and "poweroff" below), but it is not always
+# open. So every mount starts the app's program once more without its icon
+# ("--guard", EjectGuard.swift): it stays in the background for as long as a
+# drive is mounted by us and does the same. The app and the guard settle
+# between them which of the two is on watch.
+guard_running() {
+    local pid="" stamp=""
+    [ -f "$STATE/guard.pid" ] && read -r pid stamp <"$STATE/guard.pid"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    ps -o command= -p "$pid" 2>/dev/null | grep -q -- ' --guard' || return 1
+    [ "$stamp" = "$(stat -f %m "$APP_BIN" 2>/dev/null)" ] && return 0
+    kill "$pid" 2>/dev/null                              # of the app as it was before an update
+    return 1
+}
+ensure_guard() {
+    local i
+    [ -z "${NTFSRW_NO_GUARD:-}" ] && [ "$(pref quickEject 1)" = 1 ] && [ -x "$APP_BIN" ] || return 0
+    guard_running && return 0
+    # an app from before 0.8.5 would take --guard for nothing and open a second icon in the menu bar
+    grep -q '<key>NTFSGuard</key>' "${APP_BIN%/MacOS/*}/Info.plist" 2>/dev/null || return 0
+    ( "$APP_BIN" --guard </dev/null >/dev/null 2>&1 & )
+    # it leaves our process group first thing, or it would end with the launch agent that started us
+    for i in 1 2 3 4 5 6 7 8 9 10; do guard_running && break; sleep 0.1; done
+    return 0
+}
+
+# For the app and the guard, when you log out, restart or shut down and the
+# apps have quit: end every mount of ours now. macOS unmounts the volumes of
+# whoever logs out, the slow way: a shutdown waited 25 seconds for a drive
+# that had hardly been used (2026-12-19), and would wait far longer for one
+# that had. Nobody is asked who has files open: what is still running is
+# stopped by macOS in a moment anyway. Prints how many mounts were ended.
+cmd_poweroff() {
+    local f id mp pid i n=0 pids="" left
+    [ "$(pref quickEject 1)" = 1 ] || { say 0; return 2; }
+    for f in "$STATE/mounts"/*; do
+        [ -f "$f" ] || continue
+        id=$(basename "$f"); mp=$(cat "$f")
+        [ -n "$mp" ] && is_mounted "$mp" || continue
+        pid=$(driver_pid "$id") || continue
+        module_of "$pid" >/dev/null || continue
+        LEAVE_STANDIN=1; END_BY=$(( $(date +%s) + 6 ))
+        if end_mount "$mp" "$pid"; then
+            logline "$id ($mp): ended as the Mac logs out, restarts or shuts down"
+            pids="$pids $id:$pid"; n=$((n + 1))
+            # after a restart it is gone anyway; after a logout it would stay
+            ( drop_standin "$STANDIN_DISK" "$STANDIN_IMAGE" </dev/null >/dev/null 2>&1 & )
+        fi
+        LEAVE_STANDIN=""; END_BY=""
+    done
+    # the drivers write out what they hold and end: normally well within a second
+    for i in $(seq 1 24); do
+        left=""
+        for f in $pids; do
+            if kill -0 "${f#*:}" 2>/dev/null; then left="$left $f"
+            else rm -f "$STATE/mounts/${f%%:*}" "$STATE/tidy/${f%%:*}" "$STATE/modules/${f#*:}"; fi
+        done
+        pids="$left"; [ -n "$pids" ] || break
+        sleep 0.25
+    done
+    say "$n"
+}
+
 # For the menu bar app, which macOS asks before Finder unmounts a volume: end
 # our mount at $1 our way first, so that the unmount macOS then does finds
 # nothing it has to wait for (see "ending a mount" above). macOS waits ten
@@ -1198,6 +1271,7 @@ cmd_automount() {   # [diskNsM]
         say "$(date '+%F %T') automount $id"
         mount_one "$id"
     done
+    [ -n "$(ls "$STATE/modules" 2>/dev/null)" ] && ensure_guard      # for mounts made before an update, too
     if [ -n "$only" ] && ! rw_mountpoint "$only" >/dev/null; then
         p=$(disk_plist "$only")
         if [ -z "$(pl_get "$p" MountPoint)" ]; then
@@ -1228,6 +1302,7 @@ cmd_auto() {
     <array>$prog</array>
     <key>StartOnMount</key><true/>
     <key>RunAtLoad</key><true/>
+    <key>AbandonProcessGroup</key><true/>
     <key>ProcessType</key><string>Background</string>
 </dict>
 </plist>
@@ -1364,6 +1439,19 @@ cmd_selftest() {
             ok "All 600 are listed."
         else
             err "Only $i of the 600 are listed. Folders on your drives would show up incomplete in Finder: reinstall with install.sh."; rc=1
+        fi
+        # No second name that differs from another in capital letters only
+        # (patches/README, macos-no-case-twins). Tried with folders: of such a
+        # file macOS would repeat the making for ever if the driver answered
+        # the wrong thing.
+        if [ "$(pref noCaseTwins 1)" = 1 ]; then
+            mkdir "$mp/Case" 2>/dev/null; mkdir "$mp/case" 2>/dev/null
+            mv "$mp/Case" "$mp/CASE" 2>/dev/null
+            if [ "$(ls "$mp" 2>/dev/null | grep -i -x case | tr '\n' ' ')" = "CASE " ]; then
+                ok "A name that differs from another only in capital letters is refused, as Windows needs."
+            else
+                err "Two names that differ only in capital letters could be made. Windows could open only one of them: reinstall with install.sh."; rc=1
+            fi
         fi
     else
         err "Data read back does NOT match what was written. Do not use this setup on real drives."; rc=1
@@ -1838,6 +1926,7 @@ case "${1:-}" in
     stale)             cmd_stale ;;
     release)           cmd_release "${2:-}" ;;
     flushing)          cmd_flushing "${2:-}" ;;
+    poweroff)          cmd_poweroff ;;
     speedtest|speed)   cmd_speedtest "${2:-}" ;;
     find|search)       shift; cmd_find "$@" ;;
     selftest|test)     cmd_selftest ;;

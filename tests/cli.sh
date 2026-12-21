@@ -183,6 +183,68 @@ check "a drive is not free before its driver has ended" "$(cat "$T/gone.out")" "
 run release "/Volumes/no such volume" >/dev/null 2>&1; check "release: not a mount of ours" $? 2
 run flushing 1 >/dev/null 2>&1; check "flushing: not a driver of ours" $? 2
 
+# ---- logging out, restarting, shutting down: every mount of ours is ended, and no other
+( export NTFSRW_LIB=1 HOME="$T/home"; . "$CLI"
+  r=""; PREF=1
+  ( : ) & d1=$!; wait $d1; ( : ) & d2=$!; wait $d2          # two drivers that have ended by the time they are looked for
+  pref() { echo "$PREF"; }
+  mount() { cat "$T/mount.list"; }
+  driver_pid() { case "$1" in disk90s1) echo "$d1" ;; disk91s1) echo "$d2" ;; *) return 1 ;; esac; }
+  module_of() { echo 9; }
+  end_mount() { echo "$1" >>"$T/po.calls"; STANDIN_DISK=""; STANDIN_IMAGE=""; return 0; }
+  drop_standin() { :; }
+  logline() { :; }
+  : >"$T/po.calls"
+  printf '%s' "/Volumes/One" >"$STATE/mounts/disk90s1"; printf '%s' "/Volumes/Two" >"$STATE/mounts/disk91s1"
+  printf '%s' "/Volumes/Gone" >"$STATE/mounts/disk92s1"                    # not mounted any more
+  printf '%s\n' "/dev/disk70s1 on /Volumes/One (macfuse, local)" "/dev/disk71s1 on /Volumes/Two (macfuse, local)" \
+      "/dev/disk4s2 on /Volumes/Other (exfat, local)" >"$T/mount.list"
+  r="$r $(cmd_poweroff)"
+  [ "$(sort "$T/po.calls" | tr '\n' ' ')" = "/Volumes/One /Volumes/Two " ] && r="$r both"
+  [ -f "$STATE/mounts/disk90s1" ] || [ -f "$STATE/mounts/disk91s1" ] || r="$r cleared"
+  [ -f "$STATE/mounts/disk92s1" ] && r="$r other-kept"
+  PREF=0; : >"$T/po.calls"; printf '%s' "/Volumes/One" >"$STATE/mounts/disk90s1"
+  cmd_poweroff >/dev/null; r="$r $?"; [ -s "$T/po.calls" ] || r="$r off"
+  rm -f "$STATE/mounts"/disk9*
+  echo "$r" >"$T/po.out"
+)
+check "logging out or shutting down ends every mount of ours, and no other" "$(cat "$T/po.out")" " 2 both cleared other-kept 2 off"
+
+# ---- the guard in the background: started once, again after the app was updated, never from an app without one
+( export NTFSRW_LIB=1 HOME="$T/home"; . "$CLI"
+  r=""
+  pref() { echo 1; }
+  mkdir -p "$T/Fake.app/Contents/MacOS" "$T/Old.app/Contents/MacOS"
+  echo '<key>NTFSGuard</key><true/>' >"$T/Fake.app/Contents/Info.plist"; echo '<key>LSUIElement</key><true/>' >"$T/Old.app/Contents/Info.plist"
+  APP_BIN="$T/Fake.app/Contents/MacOS/NTFSDrives"
+  # a stand-in for the app run with --guard: notes that it was started, says who it is, stays a moment
+  { echo '#!/bin/bash'; echo '# run with --guard'; echo "echo start >>'$T/guard.starts'"
+    echo "echo \"\$\$ \$(stat -f %m '$APP_BIN')\" >'$STATE/guard.pid'"; echo 'sleep 8'; } >"$APP_BIN"
+  chmod +x "$APP_BIN"; : >"$T/guard.starts"
+  ensure_guard; ensure_guard
+  [ "$(grep -c start "$T/guard.starts")" = 1 ] && r="$r once"
+  first=$(cut -d' ' -f1 "$STATE/guard.pid")
+  touch -t 203001010000 "$APP_BIN"                                         # the app was replaced
+  ensure_guard
+  [ "$(grep -c start "$T/guard.starts")" = 2 ] && ! kill -0 "$first" 2>/dev/null && r="$r again"
+  kill "$(cut -d' ' -f1 "$STATE/guard.pid" 2>/dev/null)" 2>/dev/null; rm -f "$STATE/guard.pid"
+  NTFSRW_NO_GUARD=1 ensure_guard
+  APP_BIN="$T/Old.app/Contents/MacOS/NTFSDrives"
+  { echo '#!/bin/bash'; echo "echo start >>'$T/guard.starts'"; } >"$APP_BIN"; chmod +x "$APP_BIN"
+  ensure_guard                                        # an app from before there was a guard
+  [ "$(grep -c start "$T/guard.starts")" = 2 ] && r="$r else-not"
+  echo "$r" >"$T/guard.out"
+)
+check "the guard is started once, again after an update, and not otherwise" "$(cat "$T/guard.out")" " once again else-not"
+
+# ---- no second name that differs from another in capital letters only, unless switched off
+( export NTFSRW_LIB=1 HOME="$T/home"; . "$CLI"
+  pref() { echo "$PREF"; }
+  PREF=1; a=$(mount_opts X | grep -c 'no_case_twins'); PREF=0; b=$(mount_opts X | grep -c 'no_case_twins')
+  echo " $a $b" >"$T/opts.out"
+)
+check "names Windows cannot tell apart are refused unless that is switched off" "$(cat "$T/opts.out")" " 1 0"
+
 # ---- Finder settings file: ours is written, a drive's own is left alone and noted
 ( export NTFSRW_LIB=1 HOME="$T/home"; . "$CLI"
   mkdir -p "$T/vol1" "$T/vol2"; echo "somebody else's" >"$T/vol2/.DS_Store"

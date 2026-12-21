@@ -75,3 +75,25 @@ macos-whole-dirents.patch
     for a minute after the last read).
     Check: "ntfsrw selftest" lists such a folder.
     Must be applied after macos-hidden-flag and macos-volicon-env (same file).
+
+macos-no-case-twins.patch
+    NTFS keeps "Report.txt" and "report.txt" apart, and so does ntfs-3g, but
+    Windows does not: of two such names in one folder it can open only one.
+    With the new option no_case_twins (ntfsrw passes it unless it is switched
+    off in the app's Settings) no second such name is made: creating it fails
+    (EINVAL for a file, as for a name that windows_names refuses; EEXIST for a
+    folder or a link), and so do a hard link and a rename to it. A rename that
+    only changes the case of a name is still done, and a rename onto a name
+    that exists exactly replaces it as before. Names that differ in case only
+    and are on a drive already stay as they are, each under its own name.
+    Why EINVAL for a file: macOS has looked for the name before it creates
+    the file, and not found it; on EEXIST it looks and creates again, without
+    end, and the program that asked cannot even be killed (macOS 27.3).
+    Why names are not simply found in any case, the way lowntfs-3g's
+    ignore_case does it: that was tried, and reads went wrong. The library
+    ntfs-3g talks to macFUSE through knows a file by its path, so
+    "report.txt" and "Report.txt" became two files to macOS, each with its
+    own cached contents: after a write through one name, the other still read
+    the old data and the old size.
+    Check: "ntfsrw selftest" tries to make two such folders.
+    Must be applied after macos-whole-dirents (same file).

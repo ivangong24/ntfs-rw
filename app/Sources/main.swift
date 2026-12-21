@@ -44,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         tidier?.start()
         interceptor = MountInterceptor(store: store)
         interceptor?.start()
-        ejectGuard = EjectGuard(store: store)
+        ejectGuard = EjectGuard(onChange: { [weak self] in self?.store.refresh() })
         ejectGuard?.start()
 
         if CommandLine.arguments.contains("--settings") { showSettings() }
@@ -56,12 +56,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             }
         }
         if CommandLine.arguments.contains("--self-check") { selfCheck() }
+        if CommandLine.arguments.contains("--self-check-quit") {
+            // Development aid: quit the way the Quit command does, a moment after opening
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { NSApp.terminate(nil) }
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--self-check-search"), CommandLine.arguments.count > i + 2 {
             selfCheckSearch(CommandLine.arguments[i + 1], Array(CommandLine.arguments[(i + 2)...]))
         }
         if let i = CommandLine.arguments.firstIndex(of: "--self-check-tools"), CommandLine.arguments.count > i + 1 {
             selfCheckTools(CommandLine.arguments[i + 1])
         }
+    }
+
+    /// Asked to quit. When that is macOS logging out, restarting or shutting down, the apps and
+    /// Finder have quit already and the volumes are unmounted next: end our mounts first, the
+    /// quick way (EjectGuard.swift). It takes a second or so, and macOS waits for it.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard EjectGuard.haveMounts, EjectGuard.quitEndsSession() else { return .terminateNow }
+        DispatchQueue.global(qos: .userInitiated).async {
+            EjectGuard.endAll()
+            // not by way of the main queue: it stands still if the quit was asked for from a block on it
+            RunLoop.main.perform(inModes: [.common]) { sender.reply(toApplicationShouldTerminate: true) }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+        }
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        EjectGuard.leaveBehind()
     }
 
     func updateIcon() {
@@ -364,6 +386,11 @@ enum Snapshot {
 }
 
 // MARK: - Entry point
+
+// The guard: started by the tool with every mount, for as long as a drive is mounted by us.
+// Before anything of the app is set up: it is not to count as one for macOS.
+if CommandLine.arguments.contains("--guard") { EjectGuard.runInBackground() }
+if CommandLine.arguments.contains("--guard-look") { EjectGuard.printLook() }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)

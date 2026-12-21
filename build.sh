@@ -32,7 +32,7 @@ mkdir -p "$B/src"
 # the same hunks as macos-raw-device, so once it is on, raw-device no longer
 # reverse-applies, and a naive "is it applied?" test misfires.) Re-extract when
 # a patch has changed, tracked by a checksum stamp.
-PATCH_ORDER="macos-no-fuseblk macos-volicon-env macos-hidden-flag macos-raw-device macos-bitlocker macos-whole-dirents"
+PATCH_ORDER="macos-no-fuseblk macos-volicon-env macos-hidden-flag macos-raw-device macos-bitlocker macos-whole-dirents macos-no-case-twins"
 patch_sum=$(cat $(for n in $PATCH_ORDER; do echo "$HERE/patches/$n.patch"; done) | shasum -a 256 | cut -d' ' -f1)
 if [ ! -f "$SRC/.patched" ] || [ "$(cat "$SRC/.patched" 2>/dev/null)" != "$patch_sum" ]; then
     rm -rf "$SRC"

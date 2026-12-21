@@ -71,6 +71,7 @@ cat >"$APP/Contents/Info.plist" <<EOF
     <key>CFBundleVersion</key><string>$BUILD</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
+    <key>NTFSGuard</key><true/>
     <key>NSRemovableVolumesUsageDescription</key><string>NTFS Drives reads and writes your external NTFS drives.</string>
     <key>NSAppleEventsUsageDescription</key><string>NTFS Drives asks Finder to open your drive in your usual view.</string>
     <key>NSHighResolutionCapable</key><true/>
