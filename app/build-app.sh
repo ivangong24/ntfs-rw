@@ -18,7 +18,7 @@ BUILD=$(printf '%s' "$VERSION" | awk -F. '{ print $1 * 10000 + $2 * 100 + $3 }')
 # is newer than the app. (With a signing certificate of your own the identity
 # stays the same from build to build: see tools/make-signing-cert.sh.)
 if [ -x "$APP/Contents/MacOS/NTFSDrives" ] &&
-   [ -z "$(find "$HERE" "$HERE/../ntfsrw" "$HERE/../libexec" "$HERE/../share" "$B/stage" -type f \
+   [ -z "$(find "$HERE" "$HERE/../ntfsrw" "$HERE/../libexec" "$HERE/../share" "$HERE/../LICENSE" "$B/stage" -type f \
            -newer "$APP/Contents/MacOS/NTFSDrives" 2>/dev/null)" ]; then
     echo "Up to date: $APP"; exit 0
 fi
@@ -32,6 +32,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swiftc -O -swift-version 5 -o "$APP/Contents/MacOS/NTFSDrives" "$HERE"/Sources/*.swift
 cp "$B/icons/AppIcon.icns" "$B/icons/Volume.icns" "$HERE/Resources/TidyFinder.applescript" "$APP/Contents/Resources/"
 cp -R "$HERE"/Resources/*.lproj "$APP/Contents/Resources/"          # the app's texts, one folder per language
+cp "$HERE/../LICENSE" "$APP/Contents/Resources/"                    # the app is given away with the driver in it: GPL
 
 # Everything the app installs (Settings → Install, or install.sh): the driver
 # and tools from build.sh, the command line tool, the root helper. Without a

@@ -131,3 +131,15 @@ Either removes the driver, the helper, the command line tool, the launch agent a
 ## Why not a native FSKit module?
 
 `ntfsrw` already runs on Apple's FSKit, through macFUSE's module; nothing here uses a kernel extension. A module of its own would remove the macFUSE dependency, but macOS only runs a file system module whose signature is backed by an Apple Developer account: a self-built module that claims the FSKit entitlement is killed at launch ("adhoc signed but contains restricted entitlements"). That is the trade: this project can be built, changed and installed by anyone, at the price of one extra component.
+
+## License
+
+`ntfsrw` and NTFS Drives are free software under the GNU General Public License, version 2 or (at your option) any later version. The text is in [`LICENSE`](LICENSE). Copyright © 2026 ivangong24. There is no warranty.
+
+It is the licence of what this project is built from, and what a release carries in built form:
+
+- [ntfs-3g](https://github.com/tuxera/ntfs-3g) — GPL, version 2 or later. The files in `patches/` are changes to it, and `tools/ntfsfind.c` is built on its library.
+- [dislocker](https://github.com/Aorimn/dislocker) — GPL, version 2 or later.
+- [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) — Apache 2.0 or GPL version 2 or later, used here under the GPL.
+
+The source of a release is this repository at the release's tag: `build.sh` and `build-bde.sh` fetch exactly the versions of the three that were built, by checksum. macFUSE is not part of this project or of a release; it is installed separately and has a licence of its own.
