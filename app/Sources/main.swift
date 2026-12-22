@@ -46,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         interceptor?.start()
         ejectGuard = EjectGuard(onChange: { [weak self] in self?.store.refresh() })
         ejectGuard?.start()
+        store.startUpdateChecks()
 
         if CommandLine.arguments.contains("--settings") { showSettings() }
         if CommandLine.arguments.contains("--install") {
@@ -53,6 +54,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 self.togglePopover()
                 self.store.install()
+            }
+        }
+        if CommandLine.arguments.contains("--updated") {
+            // started by the copy this one replaced (Updater.swift): the driver it carries is next
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                self.togglePopover()
+                if Installer.state == .outdated { self.store.install() }
+                else { self.store.show(banner: L("NTFS Drives was updated to version \(Update.ownVersion).")) }
             }
         }
         if CommandLine.arguments.contains("--self-check") { selfCheck() }
@@ -291,6 +300,8 @@ enum Snapshot {
             Drive(id: "disk6s1", name: "Windows Backup", bytes: 2_000_398_934_016, state: .readOnly,
                   mountPoint: "/Volumes/Windows Backup", uuid: "B", keepReadOnly: true, freeBytes: 120_398_934_016),
         ]
+        s.updateChecked = Date(timeIntervalSince1970: 1_797_950_000)
+        s.canUpdateItself = true
         s.health = [
             HealthItem(id: "macfuse", level: "ok", title: "macFUSE", detail: "Version 5.5.0"),
             HealthItem(id: "driver", level: "ok", title: "NTFS driver", detail: "ntfs-3g 2026.9.28"),
@@ -372,6 +383,16 @@ enum Snapshot {
                    to: out("panel-issue-update"), dark: dark)
             render(PanelView(store: sampleStore { $0.installed = false; $0.setup = .missing; $0.drives = []; $0.hasMacFUSE = false }),
                    to: out("panel-setup-macfuse"), dark: dark)
+            let newer = Release(version: "0.9.0", archive: URL(fileURLWithPath: "/"), signature: URL(fileURLWithPath: "/"),
+                                page: URL(string: "https://github.com"))
+            render(PanelView(store: sampleStore { $0.update = newer }), to: out("panel-app-update"), dark: dark)
+            render(StatusSettings(store: sampleStore { $0.update = newer }), to: out("settings-status-update"), dark: dark)
+            render(StatusSettings(store: sampleStore { $0.update = newer; $0.updateProgress = L("Downloading \(43)%…") }),
+                   to: out("settings-status-updating"), dark: dark)
+            render(StatusSettings(store: sampleStore { $0.update = newer; $0.canUpdateItself = false }),
+                   to: out("settings-status-update-adhoc"), dark: dark)
+            render(StatusSettings(store: sampleStore { $0.updateProblem = L("Couldn't check for updates. Try again later.") }),
+                   to: out("settings-status-update-problem"), dark: dark)
             let sampleSearch = FileSearch()
             sampleSearch.sample(drive: sampleStore { _ in }.drives[0])
             render(SearchView(store: sampleStore { _ in }, search: sampleSearch).frame(width: 780, height: 420),
@@ -410,6 +431,11 @@ if let i = CommandLine.arguments.firstIndex(of: "--self-check-run"), CommandLine
                            timeout: TimeInterval(CommandLine.arguments[i + 1]) ?? 5)
     print("code=\(r.code) seconds=\(String(format: "%.1f", Date().timeIntervalSince(started))) output=\(r.output)")
     exit(0)
+}
+
+// Development aid: `--self-check-update …` looks for a newer version the way the app does (Updater.swift).
+if let i = CommandLine.arguments.firstIndex(of: "--self-check-update") {
+    exit(Update.selfCheck(Array(CommandLine.arguments[(i + 1)...])))
 }
 
 // `ntfsrw speedtest` uses this.

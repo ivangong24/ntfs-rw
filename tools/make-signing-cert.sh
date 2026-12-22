@@ -12,8 +12,13 @@
 # What it does: makes a private key and a self-signed certificate named
 # "NTFS Drives Local Signing" (valid 10 years, for code signing only) and puts
 # both in your login keychain. Nothing leaves this Mac, and nobody else's Mac
-# will trust it: it is for running your own builds, not for giving the app away.
-# app/build-app.sh uses it from then on. The first time, macOS asks whether
+# will trust it: an app signed with it is still an app from an unknown
+# developer there. app/build-app.sh uses it from then on.
+#
+# It is also what a copy of the app knows an update by: a release
+# (tools/make-release.sh) is only installed by copies signed with the same
+# certificate. If you publish releases, keep this certificate and a backup of
+# it (Keychain Access → export "NTFS Drives Local Signing" as a .p12 file). The first time, macOS asks whether
 # codesign may use the key: choose "Always Allow". And the first build signed
 # this way is one last change of identity: macOS asks for the permissions once
 # more.

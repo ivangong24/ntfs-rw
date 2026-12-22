@@ -193,6 +193,16 @@ final class DriveStore: ObservableObject {
     @Published var setupBusy: String?
     @Published var setupError: String?
     @Published var hasMacFUSE = true
+    // A newer version of the app (Updater.swift).
+    @Published var update: Release?
+    @Published var updateChecking = false
+    @Published var updateProgress: String?
+    @Published var updateProblem: String?
+    @Published var updateChecked: Date?
+    /// When a newer version was last looked for, whatever came of it.
+    var updateAsked: Date?
+    /// Only a copy that is signed with a certificate can tell that an update is genuine.
+    var canUpdateItself = Update.signer != nil
     @Published var details: [String: DriveDetails] = [:]
     @Published var findings: [String: [Finding]] = [:]
     @Published var toolResults: [String: ToolResult] = [:]
@@ -305,11 +315,11 @@ final class DriveStore: ObservableObject {
             .joined(separator: "\n")
     }
 
-    private func background(_ work: @escaping () -> Void) {
+    func background(_ work: @escaping () -> Void) {
         DispatchQueue.global(qos: .userInitiated).async(execute: work)
     }
 
-    private func main(_ work: @escaping () -> Void) {
+    func main(_ work: @escaping () -> Void) {
         // common modes, so the panel keeps updating while it is open
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue, work)
         CFRunLoopWakeUp(CFRunLoopGetMain())

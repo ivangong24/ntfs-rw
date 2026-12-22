@@ -66,6 +66,17 @@ enum Installer {
         return cmd
     }
 
+    /// Quits, and opens the app that is in this one's place once it has: an update. Not before,
+    /// so that there is never a second icon in the menu bar or a second program watching the drives.
+    static func relaunch(arguments: [String]) {
+        let waiter = Process()
+        waiter.executableURL = URL(fileURLWithPath: "/bin/sh")
+        waiter.arguments = ["-c", "while /bin/kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do /bin/sleep 0.2; done; "
+                                  + "exec /usr/bin/open \"$0\" --args \"$@\"", Bundle.main.bundlePath] + arguments
+        try? waiter.run()
+        NSApp.terminate(nil)
+    }
+
     /// Copies this app to /Applications and starts that copy with `arguments`. Returns false if it could not.
     static func relaunchFromApplications(arguments: [String]) -> Bool {
         let fm = FileManager.default

@@ -24,6 +24,8 @@ It builds the driver and the app, asks for your Mac password once, runs a write/
 If macOS asks, allow macFUSE under
 **System Settings → General → Login Items & Extensions → File System Extensions**.
 
+**Updates.** Once a day the app asks GitHub for the newest release of this project (switch that off, or ask at once with **Check Now**, in **Settings → Status**). When there is a newer one, an **Update** button appears there and in the menu bar panel: it downloads the new app, checks it, puts it in the place of the old one and opens it again; the new app then updates the driver, which is where your Mac password is asked for. A release is only installed if it is signed with the same certificate as the copy you are running (see [Releases](#releases)); a copy that was built without a certificate says that a newer version exists and leaves it at that.
+
 ## Use
 
 **Menu bar app.** `NTFS Drives` puts a drive icon in the menu bar. Click it for a panel with one card per NTFS drive: its name, free space, whether it is *Read & Write* or *Read-Only*, and buttons for **Make Writable**, **Open in Finder** and **Eject** (the **⋯** menu has **Switch to Read-Only**, **First Aid**, **Rename**, **Speed Test** and **Details and Tools**). Problems are explained right on the card, with a **First Aid** button where that can help.
@@ -40,7 +42,7 @@ If macOS asks, allow macFUSE under
   - **Rename** writes the new name to the drive and reads it back.
   - **Speed Test** measures large-file reads and writes, random 4 KB reads and writes, and creating and deleting small files, in a hidden folder that is removed afterwards.
   - **Erase** turns the drive into an empty NTFS drive. Other external drives (ExFAT, FAT, Mac OS Extended) are listed below with **Erase as NTFS**. Internal disks are never offered.
-- **Status** — what is installed, a one-click self-test, the log, and **Uninstall**.
+- **Status** — the version and **Software Update**, what is installed, a one-click self-test, the log, and **Uninstall**.
 
 Writable drives show a blue "NTFS" drive icon on the desktop and in Finder instead of macFUSE's grey "FUSE" one. The icon is served by the driver; nothing is saved onto the drive.
 
@@ -105,6 +107,16 @@ Five patches are applied to ntfs-3g at build time (see `patches/README`): mount 
 While the menu bar app is running it also shortens the wait after plugging in: it registers with Disk Arbitration to approve mounts of external NTFS volumes, holds back macOS's own read-only mount, and runs `ntfsrw automount <disk>` at once (about 3 s until the drive is writable, nearly all of it macFUSE bringing the volume up). Drives you keep read-only, and drives that could not be made writable, are left to macOS as before. Turn on **Open NTFS Drives at login** to have this all the time; without the app the launch agent below does the job a few seconds later. To switch the shortcut off: `defaults write com.ntfsrw.menu fastMount -bool false`.
 
 Automatic mode is a per-user launch agent (`~/Library/LaunchAgents/com.ntfsrw.automount.plist`) that fires whenever a volume appears. It starts the app's own binary with `--automount`, which runs `ntfsrw automount`; started as a bare shell script, macOS's privacy system refuses to let it change disk access. Log: `~/Library/Logs/ntfsrw.log`.
+
+## Releases
+
+For whoever publishes the app. A release on GitHub is what the **Update** button installs, and copies of the app recognise a genuine one by its signature, so:
+
+1. Once: `tools/make-signing-cert.sh` makes the signing certificate. Every release has to be signed with this same one, so keep it and a backup of it (Keychain Access can export it). If it is lost, copies in use refuse every later release and have to be replaced by hand.
+2. Raise `VERSION` in `ntfsrw`, commit and push.
+3. `tools/make-release.sh` builds everything and writes `NTFS-Drives-<version>.zip` (the app, with the driver in it) and its signature `NTFS-Drives-<version>.zip.sig` into `.build/release/`, then prints the `gh release create` command that publishes the two.
+
+The app reads `https://api.github.com/repos/ivangong24/ntfs-rw/releases/latest` without signing in, so it only sees releases of a public repository (the address is `Update.repository` in `app/Sources/Updater.swift`). It takes a release that has a higher version, both files, and an archive that passes `codesign` against the running app's own requirement ("com.ntfsrw.menu, signed with this certificate") before anything is unpacked; the app inside is checked the same way once it lies next to the one it replaces. `tests/update.sh` plays this through with throwaway certificates and local files: a good release, a changed archive, another signer, an old release offered as new, a copy signed ad hoc.
 
 ## Uninstall
 

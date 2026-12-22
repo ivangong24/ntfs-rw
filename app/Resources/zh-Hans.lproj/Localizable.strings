@@ -178,6 +178,31 @@
 "Check" = "检查";
 "NTFS Drives %@" = "NTFS Drives %@";
 "Open Log" = "打开日志";
+
+/* Updates */
+"Software Update" = "软件更新";
+"Check Now" = "立即检查";
+"Retry" = "重试";
+"What's New" = "更新内容";
+"Checking for updates…" = "正在检查更新…";
+"Version %@ is available." = "有新版本 %@ 可用。";
+"Version %@ is available. This copy of NTFS Drives was signed without a certificate, so it cannot tell whether an update is genuine and does not update itself. Get the new version from the project's page." = "有新版本 %@ 可用。这份 NTFS Drives 签名时没有使用证书，无法判断更新是否可信，因此不会自行更新。请从项目页面获取新版本。";
+"Up to date. Last checked %@." = "已是最新版本。上次检查：%@。";
+"Not checked yet." = "尚未检查。";
+"Check for updates automatically" = "自动检查更新";
+"Once a day, NTFS Drives asks GitHub which version is the newest. Nothing is installed until you click Update." = "NTFS Drives 每天向 GitHub 查询一次最新版本。在你点按“更新”之前不会安装任何内容。";
+"Downloading…" = "正在下载…";
+"Downloading %lld%%…" = "正在下载 %lld%%…";
+"Couldn't check for updates. Try again later." = "无法检查更新。请稍后再试。";
+"No version of NTFS Drives has been published yet." = "NTFS Drives 尚未发布任何版本。";
+"The update could not be downloaded. Try again later." = "无法下载更新。请稍后再试。";
+"The update was not signed like this copy of NTFS Drives, so it was not installed." = "此更新的签名与这份 NTFS Drives 不一致，因此没有安装。";
+"The update could not be unpacked." = "无法解压更新。";
+"The download is not version %@, so it was not installed." = "下载的内容不是版本 %@，因此没有安装。";
+"The new version could not be put in place of this one. %@" = "无法用新版本替换当前版本。%@";
+"Wait until NTFS Drives has finished what it is doing with your drives, then try again." = "请等 NTFS Drives 完成对磁盘的当前操作后再试。";
+"NTFS Drives %@ is available" = "NTFS Drives %@ 可用";
+"NTFS Drives was updated to version %@." = "NTFS Drives 已更新到版本 %@。";
 "File System Extensions…" = "文件系统扩展…";
 "Uninstall…" = "卸载…";
 "Remove NTFS Drives" = "移除 NTFS Drives";

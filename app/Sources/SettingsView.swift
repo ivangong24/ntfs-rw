@@ -10,9 +10,11 @@ enum PrefKey {
     static let fastMount = "fastMount"      // no switch in the window: defaults write com.ntfsrw.menu fastMount -bool false
     static let quickEject = "quickEject"    // nor for this one; the tool reads it too
     static let noCaseTwins = "noCaseTwins"  // the tool reads it when it mounts
+    static let checkForUpdates = "checkForUpdates"
+    static let updateChecked = "updateChecked"      // when the newest version was last looked up
     static let defaults: [String: Any] = [notifications: true, revealInFinder: false, customIcon: true,
                                           tidyFinder: true, fastMount: true, quickEject: true,
-                                          noCaseTwins: true]
+                                          noCaseTwins: true, checkForUpdates: true]
 }
 
 struct GeneralSettings: View {
@@ -110,6 +112,7 @@ extension GeneralSettings {
 
 struct StatusSettings: View {
     @ObservedObject var store: DriveStore
+    @AppStorage(PrefKey.checkForUpdates) private var checkForUpdates = true
 
     private var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
@@ -117,6 +120,32 @@ struct StatusSettings: View {
 
     var body: some View {
         Form {
+            Section {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("NTFS Drives \(version)")
+                        Text(updateStatus).font(.subheadline)
+                            .foregroundStyle(store.updateProblem == nil ? Color.secondary : Color.red)
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        if let page = store.update?.page {
+                            Button("What's New") { NSWorkspace.shared.open(page) }.buttonStyle(.link).font(.subheadline)
+                        }
+                    }
+                    Spacer()
+                    if store.updateChecking || store.updateProgress != nil {
+                        ProgressView().controlSize(.small)
+                    } else if store.update != nil && store.canUpdateItself {
+                        Button(store.updateProblem == nil ? "Update" : "Retry") { store.installUpdate() }
+                    } else {
+                        Button("Check Now") { store.checkForUpdate(byHand: true) }
+                    }
+                }
+                Toggle(isOn: $checkForUpdates) {
+                    Text("Check for updates automatically")
+                    Text("Once a day, NTFS Drives asks GitHub which version is the newest. Nothing is installed until you click Update.")
+                }
+            } header: { Text("Software Update") }
+
             Section {
                 if store.health.isEmpty {
                     Text("Checking…").foregroundStyle(.secondary)
@@ -173,7 +202,6 @@ struct StatusSettings: View {
                         }
                     }
                     Spacer()
-                    Text("NTFS Drives \(version)").foregroundStyle(.secondary)
                 }
                 if store.setup != .development {
                     HStack(alignment: .firstTextBaseline) {
@@ -192,7 +220,22 @@ struct StatusSettings: View {
         .formStyle(.grouped)
         .frame(width: 500)
         .fixedSize(horizontal: false, vertical: true)
-        .onAppear { store.refreshHealth() }
+        .onAppear { store.refreshHealth(); store.checkForUpdateIfDue() }
+    }
+
+    private var updateStatus: String {
+        if let problem = store.updateProblem { return problem }
+        if let progress = store.updateProgress { return progress }
+        if store.updateChecking { return L("Checking for updates…") }
+        if let update = store.update {
+            return store.canUpdateItself
+                ? L("Version \(update.version) is available.")
+                : L("Version \(update.version) is available. This copy of NTFS Drives was signed without a certificate, so it cannot tell whether an update is genuine and does not update itself. Get the new version from the project's page.")
+        }
+        if let checked = store.updateChecked {
+            return L("Up to date. Last checked \(checked.formatted(date: .abbreviated, time: .shortened)).")
+        }
+        return L("Not checked yet.")
     }
 
     private func askUninstall() {

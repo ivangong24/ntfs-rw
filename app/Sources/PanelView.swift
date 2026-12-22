@@ -54,7 +54,9 @@ struct PanelView: View {
                     DriveCard(drive: drive, store: store, openDrives: openDrives, openSearch: openSearch, close: close)
                 }
             }
-            if store.installed && store.setup == .outdated {
+            if store.update != nil && store.canUpdateItself {
+                AppUpdateBar(store: store)      // the new app brings its driver along
+            } else if store.installed && store.setup == .outdated {
                 UpdateBar(store: store)
             }
         }
@@ -393,19 +395,43 @@ struct UpdateBar: View {
     @ObservedObject var store: DriveStore
 
     var body: some View {
+        OfferBar(title: L("A driver update is ready"), working: store.setupBusy, problem: store.setupError,
+                 button: L("Update")) { store.install() }
+    }
+}
+
+/// A newer version of the app has been published.
+struct AppUpdateBar: View {
+    @ObservedObject var store: DriveStore
+
+    var body: some View {
+        OfferBar(title: L("NTFS Drives \(store.update?.version ?? "") is available"), working: store.updateProgress,
+                 problem: store.updateProblem, button: store.updateProblem == nil ? L("Update") : L("Retry")) { store.installUpdate() }
+    }
+}
+
+/// A line in the panel that offers one thing to do, and shows how that is going.
+struct OfferBar: View {
+    let title: String
+    let working: String?
+    let problem: String?
+    let button: String
+    var action: () -> Void
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
-                Text("A driver update is ready").font(.system(size: 12, weight: .medium))
+                Text(title).font(.system(size: 12, weight: .medium))
                 Spacer()
-                if let working = store.setupBusy {
+                if let working {
                     ProgressView().controlSize(.small)
                     Text(working).font(.system(size: 11)).foregroundStyle(.secondary)
                 } else {
-                    Button("Update") { store.install() }.controlSize(.small)
+                    Button(button, action: action).controlSize(.small)
                 }
             }
-            if let problem = store.setupError {
+            if let problem {
                 Text(problem).font(.system(size: 11)).foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }

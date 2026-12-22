@@ -21,7 +21,7 @@
 
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
-VERSION=0.8.5
+VERSION=0.8.6
 
 PREFIX="${NTFSRW_PREFIX:-/usr/local/ntfs-rw}"
 NTFS3G="$PREFIX/bin/ntfs-3g"
