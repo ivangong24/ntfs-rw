@@ -368,7 +368,7 @@ struct SetupView: View {
                 }
             } else if Installer.payload == nil && !store.isPreview {
                 Text("Setup isn't finished").font(.system(size: 13, weight: .semibold))
-                Text("Open Terminal and run:\n~/github/ntfs-rw/install.sh")
+                Text("Open Terminal and run install.sh in the folder with the source of NTFS Drives.")
                     .font(.system(size: 11.5)).foregroundStyle(.secondary).multilineTextAlignment(.center).textSelection(.enabled)
             } else {
                 Text("Set up NTFS Drives").font(.system(size: 13, weight: .semibold))

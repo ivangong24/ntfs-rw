@@ -113,7 +113,7 @@
 "First, install macFUSE" = "请先安装 macFUSE";
 "macFUSE is the free system component that lets apps add file systems to macOS. Install it, allow it when macOS asks, then come back here." = "macFUSE 是一个免费的系统组件，让 App 可以为 macOS 添加文件系统。请安装它，在 macOS 询问时选择允许，然后回到这里。";
 "Setup isn't finished" = "设置尚未完成";
-"Open Terminal and run:\n~/github/ntfs-rw/install.sh" = "打开“终端”并运行：\n~/github/ntfs-rw/install.sh";
+"Open Terminal and run install.sh in the folder with the source of NTFS Drives." = "打开“终端”，在 NTFS Drives 的源代码文件夹中运行 install.sh。";
 "Set up NTFS Drives" = "设置 NTFS Drives";
 "This installs the disk driver that lets your Mac write to NTFS drives. You'll be asked for your Mac password once." = "这会安装让 Mac 能写入 NTFS 磁盘的驱动程序。系统会要求你输入一次 Mac 密码。";
 "Install" = "安装";

@@ -1,8 +1,8 @@
 #!/bin/bash
-# Build and install ntfsrw from source. Run this in Terminal (it asks for your
-# Mac password once):
+# Build and install ntfsrw from source. Run this in Terminal, in the folder it
+# is in (it asks for your Mac password once):
 #
-#     ~/github/ntfs-rw/install.sh
+#     ./install.sh
 #
 # The app can do the installing itself (open it and click Install or Update);
 # this script is the same thing for people who build from source, and uses the
